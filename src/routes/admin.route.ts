@@ -1,4 +1,15 @@
 import express from 'express'
+import {
+  adminArchivePlan,
+  adminBillingOverview,
+  adminCreatePlan,
+  adminListFeatures,
+  adminListPlans,
+  adminReconcileNow,
+  adminRetryPlanSetup,
+  adminSetFeatureGate,
+  adminUpdatePlan,
+} from '../controllers/billingAdmin.controller.js'
 import { authenticate } from '../middlewares/auth.middleware.js'
 import { requireAdmin } from '../middlewares/rbac.js'
 import {
@@ -143,5 +154,25 @@ router.get('/readers', getReaders)
  *       200: { description: Books page }
  */
 router.get('/books', getBooks)
+
+/* ------------------------------------------------------------ billing */
+
+/*
+  Everything below sits behind `requireAdmin`, applied above. Plans decide what
+  is sold; gates decide what is withheld. Both are money decisions, so both
+  are the administrator's alone.
+*/
+
+router.get('/billing/overview', adminBillingOverview)
+router.post('/billing/reconcile', adminReconcileNow)
+
+router.get('/billing/plans', adminListPlans)
+router.post('/billing/plans', adminCreatePlan)
+router.patch('/billing/plans/:planId', adminUpdatePlan)
+router.post('/billing/plans/:planId/retry-setup', adminRetryPlanSetup)
+router.delete('/billing/plans/:planId', adminArchivePlan)
+
+router.get('/billing/features', adminListFeatures)
+router.patch('/billing/features/:featureKey', adminSetFeatureGate)
 
 export default router

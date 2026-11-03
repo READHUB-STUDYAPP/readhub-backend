@@ -10,6 +10,7 @@ import {
   appleAuth,
   passwordOTP,
 } from '../controllers/auth.controller.js'
+import { sensitiveLimiter } from '../middlewares/rateLimit.js'
 
 const router = express.Router()
 
@@ -45,7 +46,7 @@ const router = express.Router()
  *       400:
  *         description: Validation error or email/username already exists
  */
-router.post('/register', register)
+router.post('/register', sensitiveLimiter, register)
 
 /**
  * @swagger
@@ -75,7 +76,7 @@ router.post('/register', register)
  *       400:
  *         description: Invalid credentials
  */
-router.post('/login', login)
+router.post('/login', sensitiveLimiter, login)
 
 /**
  * @swagger
@@ -191,7 +192,7 @@ router.post('/logout', logout)
  *       401:
  *         description: User not found
  */
-router.post('/forget-password', passwordOTP)
+router.post('/forget-password', sensitiveLimiter, passwordOTP)
 
 /**
  * @swagger
@@ -217,7 +218,7 @@ router.post('/forget-password', passwordOTP)
  *       400:
  *         description: Invalid or expired code
  */
-router.post('/password-token-verification', passwordTokenVerification)
+router.post('/password-token-verification', sensitiveLimiter, passwordTokenVerification)
 
 /**
  * @swagger
@@ -253,6 +254,6 @@ router.post('/password-token-verification', passwordTokenVerification)
  *       404:
  *         description: User not found
  */
-router.patch('/reset-password', resetPassword)
+router.patch('/reset-password', sensitiveLimiter, resetPassword)
 
 export default router
