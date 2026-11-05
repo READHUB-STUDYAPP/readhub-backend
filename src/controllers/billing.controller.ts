@@ -8,6 +8,7 @@ import { resolveByReference, startCheckout } from '../services/billing/checkout.
 import { entitlementsFor, subscriptionSummary } from '../services/billing/entitlements.js'
 import { isSignedByFlutterwave } from '../services/billing/flutterwave.js'
 import { cancelFor, onProviderCancellation } from '../services/billing/lifecycle.js'
+import { audit } from '../services/audit.js'
 import PaymentEvent from '../models/paymentEvent.js'
 import {
   markEventProcessed,
@@ -104,6 +105,20 @@ export const beginCheckout = async (req: Request, res: Response) => {
     })
 
     if (!started.ok) return res.status(started.status).json({ message: started.message })
+
+    /*
+      Recorded even when an existing session is handed back.
+
+      A reader clicking Pay five times produces one charge and five entries,
+      and the five are the evidence when somebody insists they were billed
+      repeatedly. The reference ties the entry to the money.
+    */
+    await audit(req, {
+      category: 'money',
+      action: 'checkout.started',
+      target: { type: 'plan', id: planId },
+      metadata: { txRef: started.txRef, reused: started.reused, payerType, subject },
+    })
 
     return res.json({ link: started.link, txRef: started.txRef, reused: started.reused })
   } catch (error) {
@@ -371,6 +386,13 @@ export const cancelMySubscription = async (req: Request, res: Response) => {
     if (!cancelled.ok) {
       return res.status(cancelled.status).json({ message: cancelled.message })
     }
+
+    await audit(req, {
+      category: 'money',
+      action: 'subscription.cancelled',
+      target: { type: payerType, id: subject },
+      metadata: { accessUntil: cancelled.accessUntil },
+    })
 
     return res.json({
       status: 'cancelling',

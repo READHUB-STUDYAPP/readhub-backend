@@ -11,6 +11,7 @@ import PaymentIntent, {
 import Plan from '../../models/plan.js'
 import Subscription from '../../models/subscription.js'
 import { linkFlutterwaveSubscription } from './lifecycle.js'
+import { auditSystem } from '../audit.js'
 import { type FlwTransaction, paidAmountMinor, verifyTransaction } from './flutterwave.js'
 
 /**
@@ -415,6 +416,27 @@ export async function applyPayment(payment: IPayment): Promise<void> {
   await payment.save()
 
   /*
+    The entry that matters most on this whole page.
+
+    "They say they paid and have nothing" is answered here: what was taken,
+    against which plan, and what period it bought. Written after the grant is
+    durable, so an entry can never claim access that was not given.
+  */
+  await auditSystem({
+    category: 'money',
+    action: 'payment.granted',
+    target: { type: payment.subjectType, id: payment.subject },
+    metadata: {
+      amountMinor: payment.amountMinor,
+      currency: payment.currency,
+      kind: payment.kind,
+      flwTransactionId: payment.flwTransactionId,
+      extendedTo,
+      plan: plan.name,
+    },
+  })
+
+  /*
     Find out which Flutterwave subscription is now debiting this card.
 
     After the grant, and never allowed to fail it: the customer has paid and
@@ -469,6 +491,17 @@ async function refuse(
     txRef: intent?.txRef,
     reason,
   })
+
+  // Somebody has been charged and given nothing. This is the queue an
+  // operator works from, so it is recorded as a failure rather than a note.
+  await auditSystem({
+    category: 'money',
+    action: 'payment.refused',
+    outcome: 'failure',
+    target: { type: intent?.payerType, id: intent?.subject },
+    metadata: { txRef: intent?.txRef, reason },
+  })
+
   return { outcome: 'rejected', reason }
 }
 

@@ -9,6 +9,7 @@ import Subscription from '../models/subscription.js'
 import { isSupportedCurrency } from '../models/money.js'
 import { createPaymentPlan, deactivatePaymentPlan } from '../services/billing/flutterwave.js'
 import { reconcilePayments } from '../services/billing/reconcile.js'
+import { audit } from '../services/audit.js'
 
 /**
  * The administrator's side of billing: what is sold, and what is gated.
@@ -124,6 +125,14 @@ export const adminCreatePlan = async (req: Request, res: Response) => {
     })
 
     if (!created.ok) {
+      await audit(req, {
+        category: 'privileged',
+        action: 'plan.created',
+        outcome: 'failure',
+        target: { type: 'plan', id: plan._id, label: plan.name },
+        metadata: { reason: created.message, stage: 'provider' },
+      })
+
       return res.status(502).json({
         message: 'The plan was saved but Flutterwave would not accept it yet. Retry setup.',
         plan,
@@ -133,6 +142,21 @@ export const adminCreatePlan = async (req: Request, res: Response) => {
 
     plan.flwPlanId = String(created.data.id)
     await plan.save()
+
+    await audit(req, {
+      category: 'privileged',
+      action: 'plan.created',
+      target: { type: 'plan', id: plan._id, label: plan.name },
+      // The price is the part somebody will want to check years later, and it
+      // can never be edited afterwards -- so it is recorded at birth.
+      metadata: {
+        amountMinor: plan.amountMinor,
+        currency: plan.currency,
+        interval: plan.interval,
+        audience: plan.audience,
+        features: plan.features,
+      },
+    })
 
     return res.status(201).json(plan)
   } catch (error) {
@@ -158,6 +182,14 @@ export const adminRetryPlanSetup = async (req: Request, res: Response) => {
 
     plan.flwPlanId = String(created.data.id)
     await plan.save()
+
+    await audit(req, {
+      category: 'privileged',
+      action: 'plan.setup.retried',
+      target: { type: 'plan', id: plan._id, label: plan.name },
+      metadata: { flwPlanId: plan.flwPlanId },
+    })
+
     return res.json(plan)
   } catch (error) {
     return serverError(res, 'admin request failed', error)
@@ -198,6 +230,14 @@ export const adminUpdatePlan = async (req: Request, res: Response) => {
     }
 
     await plan.save()
+
+    await audit(req, {
+      category: 'privileged',
+      action: 'plan.updated',
+      target: { type: 'plan', id: plan._id, label: plan.name },
+      metadata: { name: plan.name, features: plan.features },
+    })
+
     return res.json(plan)
   } catch (error) {
     return serverError(res, 'admin request failed', error)
@@ -222,6 +262,16 @@ export const adminArchivePlan = async (req: Request, res: Response) => {
     // Stops Flutterwave starting new subscriptions on it. Existing ones keep
     // renewing, which is the point of archiving rather than cancelling.
     if (plan.flwPlanId) void deactivatePaymentPlan(plan.flwPlanId)
+
+    await audit(req, {
+      category: 'privileged',
+      action: 'plan.archived',
+      target: { type: 'plan', id: plan._id, label: plan.name },
+      // Who was on it at the time. Existing subscribers keep renewing, so the
+      // number matters when somebody later asks why money is still arriving
+      // against a plan nobody can buy.
+      metadata: { amountMinor: plan.amountMinor, currency: plan.currency },
+    })
 
     return res.json(plan)
   } catch (error) {
@@ -293,6 +343,24 @@ export const adminSetFeatureGate = async (req: Request, res: Response) => {
       { new: true, upsert: true, setDefaultsOnInsert: true },
     )
 
+    /*
+      The one action on this screen that takes something away from people.
+
+      Gating a feature removes it from everyone not on a plan that includes
+      it, so the entry records which plans could still sell it at the time --
+      the question anybody reviewing this decision will ask first.
+    */
+    const sellers = await Plan.find({ active: true, features: key, flwPlanId: { $exists: true } })
+      .select('name')
+      .lean()
+
+    await audit(req, {
+      category: 'privileged',
+      action: gated ? 'feature.gated' : 'feature.freed',
+      target: { type: 'feature', id: key, label: FEATURE_LABELS[key]?.label ?? key },
+      metadata: { soldOn: sellers.map((plan) => plan.name) },
+    })
+
     console.log('[billing] feature gate changed', { key, gated, by: req.user.id })
     return res.json(setting)
   } catch (error) {
@@ -355,9 +423,17 @@ export const adminBillingOverview = async (_req: Request, res: Response) => {
 }
 
 /** Runs the sweep now, for when somebody is waiting on an answer. */
-export const adminReconcileNow = async (_req: Request, res: Response) => {
+export const adminReconcileNow = async (req: Request, res: Response) => {
   try {
-    return res.json(await reconcilePayments())
+    const report = await reconcilePayments()
+
+    await audit(req, {
+      category: 'money',
+      action: 'reconciliation.run',
+      metadata: report as unknown as Record<string, unknown>,
+    })
+
+    return res.json(report)
   } catch (error) {
     return serverError(res, 'admin request failed', error)
   }

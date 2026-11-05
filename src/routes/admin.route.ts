@@ -10,6 +10,11 @@ import {
   adminSetFeatureGate,
   adminUpdatePlan,
 } from '../controllers/billingAdmin.controller.js'
+import {
+  auditFilters,
+  auditSummary,
+  listAuditLog,
+} from '../controllers/auditAdmin.controller.js'
 import { authenticate } from '../middlewares/auth.middleware.js'
 import { requireAdmin } from '../middlewares/rbac.js'
 import {
@@ -174,5 +179,18 @@ router.delete('/billing/plans/:planId', adminArchivePlan)
 
 router.get('/billing/features', adminListFeatures)
 router.patch('/billing/features/:featureKey', adminSetFeatureGate)
+
+/* -------------------------------------------------------------- audit log */
+
+/*
+  Read-only, and deliberately so.
+
+  There is no route here to edit or delete an entry, and there should never be
+  one: the value of this collection rests entirely on an administrator being
+  unable to tidy it afterwards.
+*/
+router.get('/audit', listAuditLog)
+router.get('/audit/filters', auditFilters)
+router.get('/audit/summary', auditSummary)
 
 export default router

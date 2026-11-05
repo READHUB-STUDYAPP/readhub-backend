@@ -14,6 +14,7 @@ import {
 } from '../services/AppleAuth.js'
 import { sendVerificationEmail } from '../services/sendVerificationEmail.js'
 import VerificationCode from '../models/Verify-user.js'
+import { audit, auditAnonymous } from '../services/audit.js'
 
 const errMessage = (error: unknown): string =>
   error instanceof Error ? error.message : String(error)
@@ -164,6 +165,20 @@ export const login = async (req: Request, res: Response) => {
 
     const user = await User.findOne({ email })
     if (!user) {
+      /*
+        Recorded, with the address it came from.
+
+        The response stays deliberately vague either way, so the endpoint does
+        not confirm which accounts exist. The log knows the difference, because
+        one address trying many addresses looks nothing like one account being
+        guessed at, and an operator needs to tell them apart.
+      */
+      await auditAnonymous(req, {
+        category: 'security',
+        action: 'auth.login.failed',
+        attemptedIdentity: email,
+        metadata: { reason: 'no such account' },
+      })
       return res.status(400).json({ message: 'Invalid email or password' })
     }
 
@@ -187,6 +202,14 @@ export const login = async (req: Request, res: Response) => {
 
     const isMatch = await bcrypt.compare(password, user.password)
     if (!isMatch) {
+      await auditAnonymous(req, {
+        category: 'security',
+        action: 'auth.login.failed',
+        attemptedIdentity: email,
+        // The account exists and the password did not match -- the half of
+        // the picture the response above deliberately hides.
+        metadata: { reason: 'wrong password', account: String(user._id) },
+      })
       return res.status(400).json({ message: 'Invalid email or password' })
     }
 
@@ -204,6 +227,21 @@ export const login = async (req: Request, res: Response) => {
 
     res.cookie('refreshToken', refreshToken, {
       ...refreshCookieOptions(),
+    })
+
+    /*
+      The actor is attached by hand.
+
+      This runs before any authentication middleware has seen the request, so
+      `req.user` is empty -- and an entry reading "Anonymous signed in" would
+      be the least useful line in the whole log.
+    */
+    await audit(Object.assign(req, { user: { id: String(user._id) } }), {
+      category: 'security',
+      action: 'auth.login',
+      actorName: user.username || user.email,
+      actorRole: user.role,
+      metadata: { provider: 'local' },
     })
 
     return res.status(200).json({
