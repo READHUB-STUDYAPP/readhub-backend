@@ -1,0 +1,436 @@
+import type { Request, Response } from 'express'
+
+import PaymentIntent from '../models/paymentIntent.js'
+import User from '../models/User.js'
+import Plan, { type PlanAudience } from '../models/plan.js'
+import CommunityMember from '../models/communityMember.js'
+import { resolveByReference, startCheckout } from '../services/billing/checkout.js'
+import {
+  clientLimitsFor,
+  entitlementsFor,
+  subscriptionSummary,
+} from '../services/billing/entitlements.js'
+import { isSignedByFlutterwave } from '../services/billing/flutterwave.js'
+import { cancelFor, onProviderCancellation } from '../services/billing/lifecycle.js'
+import { audit } from '../services/audit.js'
+import { acceptingPayments } from '../models/billingSwitch.js'
+import PaymentEvent from '../models/paymentEvent.js'
+import {
+  markEventProcessed,
+  recordEvent,
+  settleTransaction,
+} from '../services/billing/settle.js'
+
+/**
+ * What a caller is told when something breaks.
+ *
+ * Never the underlying message. A Mongoose cast error names models and schema
+ * paths, and a driver error fingerprints the stack -- all of it free
+ * reconnaissance. The real error goes to the log, where it is useful and not
+ * readable by whoever sent the request.
+ */
+function serverError(res: Response, where: string, error: unknown) {
+  console.error(`[billing] ${where}`, error)
+  return res.status(500).json({ message: 'Something went wrong. Please try again.' })
+}
+
+const param = (value: unknown): string => (Array.isArray(value) ? value[0] : String(value ?? ''))
+
+/* ------------------------------------------------------------------ plans */
+
+/** What a buyer may choose from. Archived plans are not offered. */
+export const listPlans = async (req: Request, res: Response) => {
+  try {
+    const audience = param(req.query.audience) || 'reader'
+    if (!['reader', 'community'].includes(audience)) {
+      return res.status(400).json({ message: 'Unknown audience' })
+    }
+
+    const plans = await Plan.find({
+      audience: audience as PlanAudience,
+      active: true,
+      flwPlanId: { $exists: true },
+    })
+      .select('name description interval amountMinor currency features')
+      .sort({ amountMinor: 1 })
+      .lean()
+
+    return res.json(plans)
+  } catch (error) {
+    return serverError(res, 'request failed', error)
+  }
+}
+
+/* --------------------------------------------------------------- checkout */
+
+/**
+ * Opens a checkout for the caller, or for a community they may pay for.
+ *
+ * Who may pay for a community is deliberately narrow: an owner. Paying is a
+ * commitment on the community's behalf and the owner is the one who holds it.
+ */
+export const beginCheckout = async (req: Request, res: Response) => {
+  try {
+    if (!req.user?.id) return res.status(401).json({ message: 'Unauthorized' })
+
+    /*
+      The switch, checked before anything else costs anything.
+
+      Only new checkouts stop. Renewals already enrolled at the provider carry
+      on, the sweep keeps settling what was taken moments earlier, and
+      cancelling stays available throughout -- the one thing worse than being
+      unable to pay is being unable to stop paying.
+    */
+    const switchState = await acceptingPayments()
+    if (!switchState.on) {
+      return res.status(503).json({
+        message:
+          switchState.message ||
+          'Payments are paused at the moment. Nothing has been charged -- please try again shortly.',
+        paused: true,
+      })
+    }
+
+    const planId = param(req.body?.planId)
+    const payerType = param(req.body?.payerType) || 'user'
+    if (!['user', 'community'].includes(payerType)) {
+      return res.status(400).json({ message: 'Unknown payer' })
+    }
+
+    const user = await User.findById(req.user.id).select('email username').lean()
+    if (!user?.email) {
+      return res.status(400).json({ message: 'Your account needs an email address first' })
+    }
+
+    let subject = req.user.id
+
+    if (payerType === 'community') {
+      subject = param(req.body?.communityId)
+      const membership = await CommunityMember.findOne({
+        community: subject,
+        user: req.user.id,
+      })
+        .select('role')
+        .lean()
+
+      if (membership?.role !== 'owner') {
+        return res.status(403).json({ message: 'Only the owner can subscribe a community' })
+      }
+    }
+
+    const started = await startCheckout({
+      planId,
+      payerType: payerType as 'user' | 'community',
+      subject,
+      initiatedBy: req.user.id,
+      customerEmail: user.email,
+      customerName: user.username,
+    })
+
+    if (!started.ok) return res.status(started.status).json({ message: started.message })
+
+    /*
+      Recorded even when an existing session is handed back.
+
+      A reader clicking Pay five times produces one charge and five entries,
+      and the five are the evidence when somebody insists they were billed
+      repeatedly. The reference ties the entry to the money.
+    */
+    await audit(req, {
+      category: 'money',
+      action: 'checkout.started',
+      target: { type: 'plan', id: planId },
+      metadata: { txRef: started.txRef, reused: started.reused, payerType, subject },
+    })
+
+    return res.json({ link: started.link, txRef: started.txRef, reused: started.reused })
+  } catch (error) {
+    return serverError(res, 'request failed', error)
+  }
+}
+
+/**
+ * Where the browser lands after checkout.
+ *
+ * The query string Flutterwave appends is ignored entirely. It is attacker
+ * controlled -- anyone can open this URL with `status=successful` -- so the
+ * reference is taken and the provider is asked what really happened.
+ */
+export const confirmCheckout = async (req: Request, res: Response) => {
+  try {
+    if (!req.user?.id) return res.status(401).json({ message: 'Unauthorized' })
+
+    const txRef = param(req.query.tx_ref) || param(req.body?.txRef)
+    if (!txRef) return res.status(400).json({ message: 'No payment reference' })
+
+    /*
+      The caller must own the reference.
+
+      Without this, any signed-in account could ask about any reference it came
+      across -- in a screenshot, a support ticket, a Referer header -- and learn
+      a stranger's payment state. It also made every request an authenticated
+      call to Flutterwave under our secret key, so a loop could exhaust the
+      provider rate limit that reconciliation depends on.
+    */
+    const intent = await PaymentIntent.findOne({ txRef }).select('initiatedBy').lean()
+    if (!intent || String(intent.initiatedBy) !== req.user.id) {
+      return res.status(404).json({ message: 'No payment found under that reference' })
+    }
+
+    const resolved = await resolveByReference(txRef)
+    if (!resolved.ok) return res.status(502).json({ message: 'Could not reach the payment provider' })
+
+    // The status, never the reason: the reason distinguishes failure modes and
+    // is diagnostic, not something a browser needs.
+    return res.json({ status: resolved.status })
+  } catch (error) {
+    return serverError(res, 'request failed', error)
+  }
+}
+
+/* --------------------------------------------------------------- webhook */
+
+/**
+ * Flutterwave's notifications.
+ *
+ * Unauthenticated by necessity -- it is called by a machine that has no session
+ * -- and so gated entirely on the shared secret in `verif-hash`. A request that
+ * does not carry it is dropped without a word: a 401 with a message is a
+ * free oracle for anyone probing the endpoint.
+ *
+ * Answers 200 as soon as the event is safely written down, before acting on it.
+ * Flutterwave retries anything that is not a 2xx, and retrying is how one
+ * payment becomes two attempts to honour it -- the write is the durable part,
+ * and the unique key on it is what makes a retry harmless anyway.
+ */
+export const flutterwaveWebhook = async (req: Request, res: Response) => {
+  try {
+    if (!isSignedByFlutterwave(req.header('verif-hash'))) {
+      return res.status(401).end()
+    }
+
+    const body = req.body as {
+      event?: string
+      data?: {
+        id?: number | string
+        tx_ref?: string
+        status?: string
+        customer?: { email?: string; customer_email?: string }
+      }
+    }
+    const transactionId = body?.data?.id
+    const txRef = body?.data?.tx_ref
+    const eventType = body?.event ?? 'unknown'
+
+    /*
+      A subscription ending, from the provider's side.
+
+      Two things arrive here: somebody cancelled through Flutterwave rather
+      than through us, and Flutterwave giving up after three consecutive failed
+      renewals. Either way the debits have stopped, and a subscription we go on
+      treating as live is one we would keep renewing in our own records while
+      no money arrives.
+
+      Handled before the `charge.` filter below, because `data.id` on these is a
+      *subscription* id -- recording it as a transaction id would collide with a
+      real transaction and poison the dedupe index.
+    */
+    if (eventType.startsWith('subscription.')) {
+      const email = body?.data?.customer?.email ?? body?.data?.customer?.customer_email
+      const subscriptionId = transactionId ? String(transactionId) : undefined
+
+      await recordEvent({
+        dedupeKey: `${eventType}:sub:${subscriptionId ?? email ?? 'none'}`,
+        source: 'webhook',
+        eventType,
+        payload: body,
+      })
+
+      if (/cancel|deactivat|complet/i.test(eventType)) {
+        const stopped = await onProviderCancellation({
+          flwSubscriptionId: subscriptionId,
+          customerEmail: email,
+        })
+        if (!stopped) {
+          console.warn('[billing] a provider cancellation matched no subscription', {
+            eventType,
+            subscriptionId,
+          })
+        }
+      }
+
+      return res.status(200).end()
+    }
+
+    if (!transactionId) {
+      // Nothing to verify. Recorded so it is visible, then accepted so it is
+      // not retried forever.
+      /*
+        Keyed on the event rather than the clock. A unique-by-construction key
+        let anyone holding the shared secret write an unbounded number of rows
+        with an uncapped payload.
+      */
+      await recordEvent({
+        dedupeKey: `malformed:${eventType}:${txRef ?? 'none'}`,
+        source: 'webhook',
+        eventType,
+        txRef,
+        payload: body,
+      })
+      return res.status(200).end()
+    }
+
+    /*
+      Keyed on the event and the transaction, which is what actually has to be
+      unique. A redelivery of the same thing loses to the index and is not
+      processed a second time.
+    */
+    /*
+      The key carries the status as well as the transaction.
+
+      Flutterwave sends `failed` and then `successful` for one transaction when
+      a second card attempt works. Keyed on the id alone, the success would be
+      discarded as a replay of the failure and the customer charged for nothing.
+    */
+    const status = String(body?.data?.status ?? 'unknown')
+    const dedupeKey = `${eventType}:${transactionId}:${status}`
+
+    const first = await recordEvent({
+      dedupeKey,
+      source: 'webhook',
+      eventType,
+      txRef,
+      flwTransactionId: String(transactionId),
+      payload: body,
+    })
+
+    if (!first) {
+      // Already handled. 200 so Flutterwave stops retrying.
+      return res.status(200).end()
+    }
+
+    if (!eventType.startsWith('charge.')) {
+      await markEventProcessed(dedupeKey)
+      return res.status(200).end()
+    }
+
+    const settled = await settleTransaction(String(transactionId), 'webhook')
+
+    /*
+      A transient failure is answered with a 500 so Flutterwave retries.
+
+      Returning 200 before the work succeeded, as this used to, meant the
+      dedupe row blocked every redelivery while nothing had actually been
+      honoured -- the retry budget spent on an event that was then dropped
+      forever. The row is cleared so the retry is not mistaken for a replay.
+    */
+    if (settled.outcome === 'unknown') {
+      await PaymentEvent.deleteOne({ dedupeKey })
+      return res.status(500).end()
+    }
+
+    await markEventProcessed(
+      dedupeKey,
+      settled.outcome === 'rejected' ? settled.reason : undefined,
+    )
+
+    if (settled.outcome === 'rejected') {
+      console.warn('[billing] webhook not honoured', { eventType, transactionId })
+    }
+
+    return res.status(200).end()
+  } catch (error) {
+    console.error('[billing] webhook blew up', error)
+    /*
+      500, not 200. An unexpected throw means nothing was honoured, and
+      Flutterwave retrying is the only thing that will get it looked at again.
+    */
+    if (!res.headersSent) res.status(500).end()
+  }
+}
+
+/* ---------------------------------------------------------- what I have */
+
+export const myBilling = async (req: Request, res: Response) => {
+  try {
+    if (!req.user?.id) return res.status(401).json({ message: 'Unauthorized' })
+
+    const context = { subjectType: 'user' as const, subject: req.user.id }
+    const [summary, entitlements, clientLimits] = await Promise.all([
+      subscriptionSummary(context),
+      entitlementsFor(context),
+      clientLimitsFor(context),
+    ])
+
+    /*
+      `clientLimits` is the part the server cannot enforce.
+
+      Sent separately from `entitlements` so a client cannot mistake one for
+      the other: everything in `entitlements` is already enforced here, and
+      everything in `clientLimits` is a number the client is trusted to honour.
+    */
+    return res.json({ subscription: summary, entitlements, clientLimits })
+  } catch (error) {
+    return serverError(res, 'request failed', error)
+  }
+}
+
+/* ------------------------------------------------------------- cancelling */
+
+/**
+ * Stops a renewal.
+ *
+ * The paid period is kept: cancelling ends the *charging*, not the thing that
+ * was already bought. A community can only be cancelled by its owner, the same
+ * person who could commit it to the payment in the first place.
+ */
+export const cancelMySubscription = async (req: Request, res: Response) => {
+  try {
+    if (!req.user?.id) return res.status(401).json({ message: 'Unauthorized' })
+
+    const payerType = param(req.body?.payerType) || 'user'
+    if (!['user', 'community'].includes(payerType)) {
+      return res.status(400).json({ message: 'Unknown payer' })
+    }
+
+    let subject = req.user.id
+
+    if (payerType === 'community') {
+      subject = param(req.body?.communityId)
+      const membership = await CommunityMember.findOne({
+        community: subject,
+        user: req.user.id,
+      })
+        .select('role')
+        .lean()
+
+      if (membership?.role !== 'owner') {
+        return res.status(403).json({ message: 'Only the owner can cancel a community plan' })
+      }
+    }
+
+    const cancelled = await cancelFor({
+      subjectType: payerType as 'user' | 'community',
+      subject,
+    })
+
+    if (!cancelled.ok) {
+      return res.status(cancelled.status).json({ message: cancelled.message })
+    }
+
+    await audit(req, {
+      category: 'money',
+      action: 'subscription.cancelled',
+      target: { type: payerType, id: subject },
+      metadata: { accessUntil: cancelled.accessUntil },
+    })
+
+    return res.json({
+      status: 'cancelling',
+      accessUntil: cancelled.accessUntil,
+      message: 'Your plan will not renew. You keep everything until the period ends.',
+    })
+  } catch (error) {
+    return serverError(res, 'request failed', error)
+  }
+}

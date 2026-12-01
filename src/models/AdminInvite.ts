@@ -1,3 +1,4 @@
+import type { AdminRole } from './adminRole.js'
 import mongoose, { Schema, Document, Model, Types } from 'mongoose'
 
 // A pending invitation for someone to become an admin. The raw token is only
@@ -7,7 +8,9 @@ import mongoose, { Schema, Document, Model, Types } from 'mongoose'
 export interface IAdminInvite extends Document {
   email: string
   tokenHash: string
+  /** Which kind of administrator this invitation creates. */
   role: 'admin'
+  adminRole: AdminRole
   invitedBy: Types.ObjectId
   expiresAt: Date
   acceptedAt?: Date
@@ -33,6 +36,12 @@ const adminInviteSchema = new Schema<IAdminInvite>(
       type: String,
       enum: ['admin'],
       default: 'admin',
+    },
+    adminRole: {
+      type: String,
+      enum: ['owner', 'manager', 'support'],
+      required: true,
+      default: 'manager',
     },
     invitedBy: {
       type: Schema.Types.ObjectId,

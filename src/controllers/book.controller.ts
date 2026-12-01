@@ -6,6 +6,7 @@ import { isStoredFileUrl } from '../utils/validators.js'
 import Book from '../models/Books.js'
 import ReadingSession from '../models/readingSession.js'
 import UserStats from '../models/userStatistics.js'
+import { allowed } from '../services/billing/gates.js'
 import { checkBookBadges, checkReadingBadges } from '../services/achievements.js'
 import { syncSharedProgress } from '../services/sharedProgress.js'
 import Notes from '../models/Notes.js'
@@ -448,17 +449,38 @@ export const getStatistics = async (req: Request, res: Response) => {
       weekMinutes[idx] += minutes
     })
 
+    /*
+      Which figures this reader may see.
+
+      There is no long-history query here to shorten -- the endpoint already
+      returns one week plus lifetime running totals -- so the honest gate is
+      which numbers are exposed, not how far back they reach. Free keeps the
+      week, today and the current streak; a plan adds the lifetime total and
+      the all-time best, which is what "longer history" means here.
+
+      Withheld fields are omitted rather than zeroed, and `advanced` says which
+      state this is. A zero where a real figure belongs is a lie the client
+      would faithfully render as "you have read nothing".
+    */
+    const advanced = await allowed(
+      { subjectType: 'user', subject: userId },
+      'insights.advancedStatistics',
+    )
+
     res.status(200).json({
       dailyGoal,
       todayReadingMinutes: userStats?.todayReadingMinutes || 0,
-      totalHoursRead: Number(
-        ((userStats?.totalMinutesRead || 0) / 60).toFixed(1),
-      ),
       currentStreak: userStats?.currentStreak || 0,
-      bestStreak: userStats?.bestStreak || 0,
       completedBooks,
       currentlyReading,
       weekMinutes,
+      advanced,
+      ...(advanced
+        ? {
+            totalHoursRead: Number(((userStats?.totalMinutesRead || 0) / 60).toFixed(1)),
+            bestStreak: userStats?.bestStreak || 0,
+          }
+        : {}),
     })
   } catch (error) {
     res.status(500).json({
