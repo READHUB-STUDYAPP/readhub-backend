@@ -7,7 +7,7 @@ import Book from '../models/Books.js'
 import ReadingSession from '../models/readingSession.js'
 import UserStats from '../models/userStatistics.js'
 import AdminInvite from '../models/AdminInvite.js'
-import { ADMIN_ROLES, type AdminRole } from '../models/adminRole.js'
+import { ADMIN_ROLES, capabilitiesOf, type AdminRole } from '../models/adminRole.js'
 import { sendAdminInvite } from '../services/sendAdminInvite.js'
 
 const errMessage = (error: unknown): string =>
@@ -33,10 +33,25 @@ const toInt = (v: unknown, def: number): number => {
 export const getMe = async (req: Request, res: Response) => {
   try {
     const admin = await User.findById(req.user!.id)
-      .select('username email role profilePicture createdAt')
+      .select('username email role adminRole profilePicture createdAt')
       .lean()
     if (!admin) return res.status(404).json({ message: 'Admin not found' })
-    return res.json({ admin })
+
+    /*
+      What this administrator may actually do, resolved here rather than left
+      for the panel to infer from a role name. A screen that hides a control
+      it guessed at will eventually guess wrong in the generous direction.
+
+      Falls back to manager for accounts predating roles -- the same default
+      the capability middleware uses, so the panel and the server never
+      disagree about what is allowed.
+    */
+    const adminRole = (admin.adminRole as AdminRole | undefined) ?? 'manager'
+
+    return res.json({
+      admin: { ...admin, adminRole },
+      capabilities: capabilitiesOf(adminRole),
+    })
   } catch (error) {
     return res.status(500).json({ message: errMessage(error) })
   }

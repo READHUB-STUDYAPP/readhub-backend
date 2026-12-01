@@ -51,7 +51,10 @@ export const listPlans = async (req: Request, res: Response) => {
       active: true,
       flwPlanId: { $exists: true },
     })
-      .select('name description interval amountMinor currency features')
+      // `audience` included: without it a client cannot tell a reader plan from
+      // a community one, so it cannot show the right list or send the right
+      // payerType -- and sending the wrong one is refused.
+      .select('name description audience interval amountMinor currency entitlements')
       .sort({ amountMinor: 1 })
       .lean()
 
@@ -209,7 +212,45 @@ export const flutterwaveWebhook = async (req: Request, res: Response) => {
       return res.status(401).end()
     }
 
-    const body = req.body as {
+    /*
+      Flutterwave sends two different shapes, and we had only ever handled one.
+
+      The documented v3 shape wraps everything: { event, data: { id, tx_ref } }.
+      What actually arrives for a card charge is flat and camelCased, with no
+      event field at all:
+
+        { id, txRef, flwRef, status, amount, currency, customer, ... }
+
+      Reading only the first shape meant every real delivery was filed as
+      "malformed", nothing settled from it, and every payment waited for the
+      reconciliation sweep instead. That is survivable -- the sweep is why the
+      first live payment was honoured at all -- but it makes every customer
+      wait up to five minutes for access they have paid for.
+
+      Normalised here rather than guessed at per field, so both shapes produce
+      the same three values the rest of this handler needs.
+    */
+    const raw = req.body as Record<string, unknown>
+    const nested = (raw?.data ?? {}) as Record<string, unknown>
+    const flat = raw ?? {}
+
+    const pick = <T,>(...candidates: unknown[]): T | undefined =>
+      candidates.find((v) => v !== undefined && v !== null && v !== '') as T | undefined
+
+    const transactionId = pick<number | string>(nested.id, flat.id)
+    const txRef = pick<string>(nested.tx_ref, flat.tx_ref, flat.txRef, nested.txRef)
+
+    /*
+      The flat shape carries no event name. A charge is what it is, so the
+      status stands in -- it is what the dedupe key needs to tell a failed
+      attempt from the successful retry that follows it.
+    */
+    const flatStatus = pick<string>(flat.status, nested.status)
+    const eventType =
+      pick<string>(raw?.event, (raw as { 'event.type'?: string })?.['event.type']) ??
+      (transactionId ? `charge.${String(flatStatus ?? 'unknown')}` : 'unknown')
+
+    const body = { event: eventType, data: { ...flat, ...nested } } as {
       event?: string
       data?: {
         id?: number | string
@@ -218,9 +259,6 @@ export const flutterwaveWebhook = async (req: Request, res: Response) => {
         customer?: { email?: string; customer_email?: string }
       }
     }
-    const transactionId = body?.data?.id
-    const txRef = body?.data?.tx_ref
-    const eventType = body?.event ?? 'unknown'
 
     /*
       A subscription ending, from the provider's side.
@@ -292,7 +330,7 @@ export const flutterwaveWebhook = async (req: Request, res: Response) => {
       a second card attempt works. Keyed on the id alone, the success would be
       discarded as a replay of the failure and the customer charged for nothing.
     */
-    const status = String(body?.data?.status ?? 'unknown')
+    const status = String(flatStatus ?? 'unknown')
     const dedupeKey = `${eventType}:${transactionId}:${status}`
 
     const first = await recordEvent({
