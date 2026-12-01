@@ -54,6 +54,24 @@ const LEGACY_FREE: Record<PlanAudience, PlanEntitlement[]> = {
   community: [{ feature: 'communities.unlimitedGroups', limit: 3 }],
 }
 
+/**
+ * What a *paid* plan granted before limits existed.
+ *
+ * Not `null` across the board, which was the first guess and was wrong. For
+ * groups and offline downloads, including the feature really did mean no
+ * ceiling -- the old code checked `may()` and then imposed nothing. For
+ * buddies it did not: `may()` true routed through `buddyLimits` to a PREMIUM
+ * constant of ten. Migrating that to unlimited would quietly hand every
+ * existing subscriber more than they were sold, and leave an administrator
+ * reading "no limit" on a plan that never meant it.
+ *
+ * Caught on staging by asking a subscribed reader what their limits actually
+ * were, which is the only question that would have exposed it.
+ */
+const LEGACY_PAID: Partial<Record<FeatureKey, number | null>> = {
+  'buddies.extraActivePairs': 10,
+}
+
 const AUDIENCES: PlanAudience[] = ['reader', 'community']
 
 /** Names shown in the panel. An administrator has to recognise these rows. */
@@ -109,8 +127,11 @@ export async function migratePlanEntitlements(): Promise<void> {
         .filter((feature) => feature in FEATURE_KIND)
         .map((feature) => ({
           feature,
-          // Including a feature used to mean no ceiling. It still does.
-          limit: null,
+          /*
+            What this feature actually granted on a paid plan before limits.
+            Usually no ceiling; see LEGACY_PAID for the one that was not.
+          */
+          limit: LEGACY_PAID[feature] ?? null,
         }))
 
       await Plan.updateOne({ _id: plan._id }, { $set: { entitlements } })
