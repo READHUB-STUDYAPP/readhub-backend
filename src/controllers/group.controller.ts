@@ -5,6 +5,11 @@ import { Types } from 'mongoose'
 import Book from '../models/Books.js'
 import GroupProgress from '../models/groupProgress.js'
 import Community from '../models/community.js'
+import {
+  ceilingFor,
+  refusePayment,
+} from '../services/billing/gates.js'
+import { lockedGroupsAcross } from '../services/billing/lockout.js'
 import CommunityMember, { can } from '../models/communityMember.js'
 import ReadingGroup, { MAX_BOOKS, MAX_MEMBERS } from '../models/readingGroup.js'
 
@@ -109,6 +114,46 @@ export const createGroup = async (req: Request, res: Response) => {
           .json({ message: 'You do not have permission to create a group here' })
       }
 
+      /*
+        The free ceiling on groups, if an administrator has turned it on.
+
+        Checked against the denormalised count rather than a fresh query --
+        it is maintained on every create and delete, and a group list is the
+        one thing this community screen already pays to keep accurate.
+
+        The count is denormalised on the community and maintained on every
+        create and delete, so this costs one small read rather than a count
+        over the groups collection.
+      */
+      const ceiling = await ceilingFor(
+        { subjectType: 'community', subject: communityId },
+        'communities.unlimitedGroups',
+      )
+
+      /*
+        null is no ceiling, which is what an ungated feature returns -- so this
+        stays inert until somebody decides to charge, exactly as before.
+
+        Checked at creation only. A community that drops to a smaller plan
+        keeps every group it already has and simply cannot add another until
+        it is back under; nothing here sweeps or hides what exists.
+      */
+      if (ceiling !== null) {
+        const current = await Community.findById(communityId).select('groupCount').lean()
+        const have = current?.groupCount ?? 0
+
+        if (have >= ceiling) {
+          return refusePayment(
+            res,
+            'communities.unlimitedGroups',
+            ceiling === 0
+              ? 'Reading groups are part of a paid plan. Upgrade this community to start one.'
+              : `This community's plan allows ${ceiling} reading group${ceiling === 1 ? '' : 's'} at once, and it has ${have}. Finish one first, or upgrade.`,
+            ceiling,
+          )
+        }
+      }
+
       community = communityId
     }
 
@@ -157,11 +202,23 @@ export const listGroups = async (req: Request, res: Response) => {
     const userId = req.user!.id
 
     const groups = await ReadingGroup.find({ 'members.user': userId })
-      .select('name description createdBy members books updatedAt')
+      .select('name description createdBy members books updatedAt community')
       .sort({ updatedAt: -1 })
       .limit(100)
       .populate('members.user', 'username profilePicture')
       .lean()
+
+    /*
+      Which of these a lapsed community cannot open.
+
+      Returned as a flag rather than by filtering them out. Somebody whose
+      subscription ran out needs to see that their groups still exist -- a
+      list that quietly got shorter reads as data loss, and no amount of
+      "nothing was deleted" afterwards undoes that first impression.
+    */
+    const locked = await lockedGroupsAcross(
+      groups.map((group) => (group.community ? String(group.community) : '')),
+    )
 
     return res.json({
       groups: groups.map((group) => ({
@@ -172,6 +229,7 @@ export const listGroups = async (req: Request, res: Response) => {
         bookCount: group.books.length,
         members: group.members.slice(0, 5).map((member) => member.user),
         updatedAt: group.updatedAt,
+        locked: locked.has(String(group._id)),
       })),
     })
   } catch (error) {

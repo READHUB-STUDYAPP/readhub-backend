@@ -7,6 +7,7 @@ import Book from '../models/Books.js'
 import ReadingSession from '../models/readingSession.js'
 import UserStats from '../models/userStatistics.js'
 import AdminInvite from '../models/AdminInvite.js'
+import { ADMIN_ROLES, capabilitiesOf, type AdminRole } from '../models/adminRole.js'
 import { sendAdminInvite } from '../services/sendAdminInvite.js'
 
 const errMessage = (error: unknown): string =>
@@ -32,10 +33,25 @@ const toInt = (v: unknown, def: number): number => {
 export const getMe = async (req: Request, res: Response) => {
   try {
     const admin = await User.findById(req.user!.id)
-      .select('username email role profilePicture createdAt')
+      .select('username email role adminRole profilePicture createdAt')
       .lean()
     if (!admin) return res.status(404).json({ message: 'Admin not found' })
-    return res.json({ admin })
+
+    /*
+      What this administrator may actually do, resolved here rather than left
+      for the panel to infer from a role name. A screen that hides a control
+      it guessed at will eventually guess wrong in the generous direction.
+
+      Falls back to manager for accounts predating roles -- the same default
+      the capability middleware uses, so the panel and the server never
+      disagree about what is allowed.
+    */
+    const adminRole = (admin.adminRole as AdminRole | undefined) ?? 'manager'
+
+    return res.json({
+      admin: { ...admin, adminRole },
+      capabilities: capabilitiesOf(adminRole),
+    })
   } catch (error) {
     return res.status(500).json({ message: errMessage(error) })
   }
@@ -60,10 +76,24 @@ export const inviteAdmin = async (req: Request, res: Response) => {
     const token = crypto.randomBytes(32).toString('hex')
     const expiresAt = new Date(Date.now() + INVITE_TTL_DAYS * 24 * 60 * 60 * 1000)
 
+    /*
+      Which kind of administrator this invitation creates.
+
+      Defaults to manager rather than owner. Getting this wrong in the
+      generous direction hands somebody the ability to invite more
+      administrators and stop payments, and an invitation is exactly the
+      moment nobody is paying close attention.
+    */
+    const requested = String(req.body?.adminRole ?? 'manager')
+    const adminRole = (ADMIN_ROLES as string[]).includes(requested)
+      ? (requested as AdminRole)
+      : 'manager'
+
     await AdminInvite.create({
       email,
       tokenHash: sha256(token),
       invitedBy: req.user!.id,
+      adminRole,
       expiresAt,
     })
 
@@ -140,9 +170,14 @@ export const acceptInvite = async (req: Request, res: Response) => {
     const hashedPassword = await bcrypt.hash(password, 12)
     const existing = await User.findOne({ email: invite.email })
 
+    // The role travels on the invitation, not on the acceptance: what someone
+    // may do is decided by whoever invited them, not by the person accepting.
+    const grantedRole = invite.adminRole ?? 'manager'
+
     if (existing) {
       // Promote an existing account to admin and ensure it can log in locally.
       existing.role = 'admin'
+      existing.adminRole = grantedRole
       existing.password = hashedPassword
       if (!existing.provider.includes('local')) existing.provider.push('local')
       await existing.save()
@@ -153,6 +188,7 @@ export const acceptInvite = async (req: Request, res: Response) => {
         password: hashedPassword,
         provider: ['local'],
         role: 'admin',
+        adminRole: grantedRole,
       })
     }
 
