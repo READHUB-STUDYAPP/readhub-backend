@@ -9,6 +9,7 @@ import {
   ceilingFor,
   refusePayment,
 } from '../services/billing/gates.js'
+import { lockedGroupsAcross } from '../services/billing/lockout.js'
 import CommunityMember, { can } from '../models/communityMember.js'
 import ReadingGroup, { MAX_BOOKS, MAX_MEMBERS } from '../models/readingGroup.js'
 
@@ -201,11 +202,23 @@ export const listGroups = async (req: Request, res: Response) => {
     const userId = req.user!.id
 
     const groups = await ReadingGroup.find({ 'members.user': userId })
-      .select('name description createdBy members books updatedAt')
+      .select('name description createdBy members books updatedAt community')
       .sort({ updatedAt: -1 })
       .limit(100)
       .populate('members.user', 'username profilePicture')
       .lean()
+
+    /*
+      Which of these a lapsed community cannot open.
+
+      Returned as a flag rather than by filtering them out. Somebody whose
+      subscription ran out needs to see that their groups still exist -- a
+      list that quietly got shorter reads as data loss, and no amount of
+      "nothing was deleted" afterwards undoes that first impression.
+    */
+    const locked = await lockedGroupsAcross(
+      groups.map((group) => (group.community ? String(group.community) : '')),
+    )
 
     return res.json({
       groups: groups.map((group) => ({
@@ -216,6 +229,7 @@ export const listGroups = async (req: Request, res: Response) => {
         bookCount: group.books.length,
         members: group.members.slice(0, 5).map((member) => member.user),
         updatedAt: group.updatedAt,
+        locked: locked.has(String(group._id)),
       })),
     })
   } catch (error) {

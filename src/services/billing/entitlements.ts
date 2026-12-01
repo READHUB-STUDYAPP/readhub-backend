@@ -260,7 +260,19 @@ export async function subscriptionSummary(context: EntitlementContext) {
     ...liveNow(),
   }).lean()
 
-  if (!subscription) return { subscribed: false as const }
+  if (!subscription) {
+    /*
+      Not subscribed covers two different situations, and a billing screen has
+      to tell them apart: somebody who never paid is being offered a plan,
+      somebody whose plan lapsed is being asked to renew something they had.
+      The second needs to be told their work is held, not gone.
+    */
+    const ever = await Subscription.exists({
+      subjectType: context.subjectType,
+      subject: context.subject,
+    })
+    return { subscribed: false as const, standing: ever ? ('lapsed' as const) : ('none' as const) }
+  }
 
   const plan = await Plan.findById(subscription.plan)
     .select('name interval amountMinor currency entitlements')
@@ -268,6 +280,7 @@ export async function subscriptionSummary(context: EntitlementContext) {
 
   return {
     subscribed: true as const,
+    standing: 'live' as const,
     status: subscription.status,
     planName: plan?.name,
     interval: plan?.interval,
