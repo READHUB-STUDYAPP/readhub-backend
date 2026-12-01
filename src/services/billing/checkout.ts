@@ -1,7 +1,7 @@
 import crypto from 'crypto'
 import { Types } from 'mongoose'
 
-import Plan from '../../models/plan.js'
+import Plan, { type PlanAudience } from '../../models/plan.js'
 import PaymentIntent, { type PayerType } from '../../models/paymentIntent.js'
 import { createCheckout, verifyByReference } from './flutterwave.js'
 import { applyVerifiedTransaction } from './settle.js'
@@ -33,6 +33,24 @@ export type StartResult =
   | { ok: true; link: string; txRef: string; reused: boolean }
   | { ok: false; status: number; message: string }
 
+/**
+ * A plan's audience, said in payer terms.
+ *
+ * The two enums name the same party differently: a plan is sold to a
+ * `'reader'`, and the person paying is a `'user'`. Comparing them directly
+ * meant `'reader' !== 'user'` was always true and **every reader plan was
+ * unbuyable** -- the request was refused with "that plan is not sold to this
+ * kind of subscriber", which read like a configuration mistake rather than a
+ * bug. Only community plans could ever be bought.
+ *
+ * Mapped here, once, rather than relying on two vocabularies happening to
+ * agree. Nothing in the tests caught it because the tests used one word on
+ * both sides; it took a real checkout against a real plan.
+ */
+function payerFor(audience: PlanAudience): PayerType {
+  return audience === 'community' ? 'community' : 'user'
+}
+
 /** Unguessable, and carries no meaning -- a reference is not a secret store. */
 function newTxRef(): string {
   return `rh_${crypto.randomBytes(16).toString('hex')}`
@@ -61,7 +79,7 @@ export async function startCheckout(input: {
   if (!plan || !plan.active) {
     return { ok: false, status: 404, message: 'That plan is not available' }
   }
-  if (plan.audience !== input.payerType) {
+  if (payerFor(plan.audience) !== input.payerType) {
     // A community plan bought for a reader would grant against the wrong
     // subject and be impossible to reason about afterwards.
     return { ok: false, status: 400, message: 'That plan is not sold to this kind of subscriber' }
