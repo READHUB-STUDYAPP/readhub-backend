@@ -66,6 +66,12 @@ export type NotificationType =
   | 'AUTHOR_UPDATE'
   // system
   | 'SYSTEM_ALERT'
+  // billing -- receipts and anything that changes what somebody is charged
+  | 'PAYMENT_SUCCESSFUL'
+  | 'PAYMENT_PROBLEM'
+  | 'SUBSCRIPTION_RENEWED'
+  | 'SUBSCRIPTION_CANCELLED'
+  | 'SUBSCRIPTION_EXPIRED'
 
 /**
  * How insistent this is.

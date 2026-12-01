@@ -5,6 +5,7 @@ import {
   adminCreatePlan,
   adminListFeatures,
   adminListPlans,
+  adminListSubscriptions,
   adminReconcileNow,
   adminRetryPlanSetup,
   adminSetFeatureGate,
@@ -171,6 +172,9 @@ router.get('/books', getBooks)
 */
 
 router.get('/billing/overview', adminBillingOverview)
+
+// Who is subscribed, not just how many. Readable by any admin role.
+router.get('/billing/subscriptions', adminListSubscriptions)
 
 // The kill switch. New checkouts only -- renewals and cancelling continue.
 router.get('/billing/switch', adminGetBillingSwitch)

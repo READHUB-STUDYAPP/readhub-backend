@@ -5,6 +5,8 @@ import FeatureSetting, { FEATURE_KEYS, FEATURE_LABELS, type FeatureKey } from '.
 import Plan, { FLW_INTERVAL, type PlanAudience, type PlanInterval } from '../models/plan.js'
 import PaymentIntent from '../models/paymentIntent.js'
 import Payment from '../models/payment.js'
+import User from '../models/User.js'
+import Community from '../models/community.js'
 import Subscription from '../models/subscription.js'
 import { isSupportedCurrency } from '../models/money.js'
 import { createPaymentPlan, deactivatePaymentPlan } from '../services/billing/flutterwave.js'
@@ -489,6 +491,115 @@ export const adminSetBillingSwitch = async (req: Request, res: Response) => {
 
     console.warn('[billing] payments switched', { on, by: req.user.id })
     return res.json({ on: row.acceptingPayments, message: row.message })
+  } catch (error) {
+    return serverError(res, 'admin request failed', error)
+  }
+}
+
+/* ------------------------------------------------------ who is subscribed */
+
+/**
+ * The subscriber list.
+ *
+ * The overview counts; this names. "Twelve active" is not an answer when
+ * somebody writes in asking why they were charged, or when you need to know
+ * which accounts a price change will actually touch.
+ *
+ * Paged and filterable, because this grows with the business and a screen that
+ * fetches every subscription will stop loading on the day it matters most.
+ */
+export const adminListSubscriptions = async (req: Request, res: Response) => {
+  try {
+    const page = Math.max(1, Number(param(req.query.page)) || 1)
+    const limit = Math.min(100, Math.max(1, Number(param(req.query.limit)) || 25))
+
+    const filter: Record<string, unknown> = {}
+
+    const status = param(req.query.status)
+    if (status && status !== 'all') {
+      if (!['active', 'past_due', 'cancelling', 'expired'].includes(status)) {
+        return res.status(400).json({ message: 'Unknown status' })
+      }
+      filter.status = status
+    }
+
+    const planId = param(req.query.plan)
+    if (planId && planId !== 'all') {
+      if (!Types.ObjectId.isValid(planId)) {
+        return res.status(400).json({ message: 'That is not a plan id' })
+      }
+      filter.plan = new Types.ObjectId(planId)
+    }
+
+    /*
+      Subscriptions we are billing but cannot stop, surfaced as a filter of
+      its own. It is the one query an operator needs in a hurry, and hunting
+      for it among the others wastes the time that matters.
+    */
+    if (param(req.query.uncancellable) === 'true') {
+      filter.flwSubscriptionId = { $exists: false }
+      filter.status = { $in: ['active', 'past_due'] }
+    }
+
+    const [rows, total] = await Promise.all([
+      Subscription.find(filter)
+        .sort({ createdAt: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .populate('plan', 'name amountMinor currency interval audience')
+        .lean(),
+      Subscription.countDocuments(filter),
+    ])
+
+    /*
+      Who it is for, resolved per page rather than denormalised onto the
+      subscription. A subscriber's name is not billing data, and copying it
+      here would mean a renamed account showing its old name on an invoice
+      screen forever.
+    */
+    const userIds = rows.filter((r) => r.subjectType === 'user').map((r) => r.subject)
+    const communityIds = rows.filter((r) => r.subjectType === 'community').map((r) => r.subject)
+
+    const [users, communities] = await Promise.all([
+      userIds.length
+        ? User.find({ _id: { $in: userIds } }).select('username email').lean()
+        : Promise.resolve([]),
+      communityIds.length
+        ? Community.find({ _id: { $in: communityIds } }).select('name').lean()
+        : Promise.resolve([]),
+    ])
+
+    const userById = new Map(users.map((u) => [String(u._id), u]))
+    const communityById = new Map(communities.map((c) => [String(c._id), c]))
+
+    const shaped = rows.map((row) => {
+      const who =
+        row.subjectType === 'user'
+          ? userById.get(String(row.subject))
+          : communityById.get(String(row.subject))
+
+      return {
+        ...row,
+        subscriber: {
+          type: row.subjectType,
+          name:
+            (who as { username?: string; name?: string })?.username ??
+            (who as { name?: string })?.name ??
+            'Account no longer exists',
+          email: (who as { email?: string })?.email,
+        },
+        // Stated rather than left to be worked out from a missing field.
+        cancellable: Boolean(row.flwSubscriptionId),
+      }
+    })
+
+    return res.json({
+      data: shaped,
+      page,
+      limit,
+      total,
+      totalPages: Math.max(1, Math.ceil(total / limit)),
+    })
   } catch (error) {
     return serverError(res, 'admin request failed', error)
   }
