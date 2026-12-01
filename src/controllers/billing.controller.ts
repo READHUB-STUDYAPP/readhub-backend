@@ -54,7 +54,7 @@ export const listPlans = async (req: Request, res: Response) => {
       // `audience` included: without it a client cannot tell a reader plan from
       // a community one, so it cannot show the right list or send the right
       // payerType -- and sending the wrong one is refused.
-      .select('name description audience interval amountMinor currency features')
+      .select('name description audience interval amountMinor currency entitlements')
       .sort({ amountMinor: 1 })
       .lean()
 

@@ -1,19 +1,19 @@
 import type { Types } from 'mongoose'
 
 import FeatureSetting, { FEATURE_KEYS, type FeatureKey } from '../../models/feature.js'
-import Plan from '../../models/plan.js'
+import Plan, { allowanceOf, audienceFor, type PlanAudience } from '../../models/plan.js'
 import Subscription, { type SubscriptionStatus } from '../../models/subscription.js'
-import { FREE_OFFLINE_BOOKS } from './gates.js'
 
 /**
- * Whether somebody may use a feature.
+ * Whether somebody may use a feature, and how much of it.
  *
- * Two questions, in this order, and the order is the whole design:
+ * Three questions, in this order, and the order is the whole design:
  *
  *   1. Is this feature gated at all? An administrator decides that. Until they
- *      do, the answer is no and everybody keeps what they have.
+ *      do, the answer is "no ceiling" and everybody keeps what they have.
  *   2. If it is gated, does this subject hold a live subscription whose plan
- *      includes it?
+ *      lists it? Then that plan's number wins.
+ *   3. Otherwise the free plan for their audience decides.
  *
  * The default is open. A feature that nobody has configured is free, so adding
  * a key to the catalogue never takes anything away from anyone -- the removal
@@ -52,6 +52,9 @@ function liveNow() {
   }
 }
 
+/** Just the shape these reads need, so a lean document types cleanly. */
+type EntitlementRows = { entitlements?: { feature: FeatureKey; limit: number | null }[] } | null
+
 /**
  * Which features are gated right now.
  *
@@ -63,8 +66,8 @@ export async function gatedFeatures(): Promise<Set<FeatureKey>> {
   return new Set(rows.map((row) => row.key as FeatureKey))
 }
 
-/** The features one subject's live plan includes. Empty when unsubscribed. */
-export async function subscribedFeatures(context: EntitlementContext): Promise<Set<FeatureKey>> {
+/** The plan a subject is live on, or null. */
+async function livePlanFor(context: EntitlementContext): Promise<EntitlementRows> {
   const subscription = await Subscription.findOne({
     subjectType: context.subjectType,
     subject: context.subject,
@@ -73,26 +76,143 @@ export async function subscribedFeatures(context: EntitlementContext): Promise<S
     .select('plan')
     .lean()
 
-  if (!subscription) return new Set()
-
-  const plan = await Plan.findById(subscription.plan).select('features').lean()
-  return new Set((plan?.features ?? []) as FeatureKey[])
+  if (!subscription) return null
+  return (await Plan.findById(subscription.plan).select('entitlements').lean()) as EntitlementRows
 }
 
 /**
- * The answer for every feature at once.
+ * The free tier for one audience, cached briefly.
  *
- * Built in one pass rather than a query per feature: a screen asking about six
- * of them should cost two reads, not twelve.
+ * Every gated check reads it, including inside loops, and it changes when an
+ * administrator edits the free plan -- roughly never, and never urgently. A
+ * ten-second window means a raised limit reaches people almost immediately
+ * without putting a database round trip behind every permission check in the
+ * app. `forgetFreePlans` closes even that gap when the panel writes.
+ */
+const freePlanCache = new Map<PlanAudience, { at: number; value: EntitlementRows }>()
+const FREE_PLAN_TTL_MS = 10_000
+
+async function freePlanFor(audience: PlanAudience): Promise<EntitlementRows> {
+  const hit = freePlanCache.get(audience)
+  if (hit && Date.now() - hit.at < FREE_PLAN_TTL_MS) return hit.value
+
+  const plan = (await Plan.findOne({ audience, kind: 'free' })
+    .select('entitlements')
+    .lean()) as EntitlementRows
+
+  freePlanCache.set(audience, { at: Date.now(), value: plan })
+  return plan
+}
+
+/** Drops the cache, so an administrator's edit is visible immediately. */
+export function forgetFreePlans(): void {
+  freePlanCache.clear()
+}
+
+/** The features one subject's live plan includes. Empty when unsubscribed. */
+export async function subscribedFeatures(context: EntitlementContext): Promise<Set<FeatureKey>> {
+  const plan = await livePlanFor(context)
+  return new Set((plan?.entitlements ?? []).map((row) => row.feature))
+}
+
+/**
+ * How much of one feature a subject may use. `null` means no ceiling.
+ *
+ * A plan's number wins even when it is *smaller* than the free tier. An
+ * administrator who builds that plan has said what they meant, and silently
+ * rounding somebody up to the free allowance would sell one thing and deliver
+ * another.
+ *
+ * Returns 0, never a negative. 0 means "gated, and you have none" -- which
+ * every caller can compare against a count without special-casing.
+ */
+export async function allowanceFor(
+  context: EntitlementContext,
+  feature: FeatureKey,
+): Promise<number | null> {
+  const gated = await gatedFeatures()
+  if (!gated.has(feature)) return null
+
+  const plan = await livePlanFor(context)
+  if (plan) {
+    const paid = allowanceOf(plan.entitlements, feature)
+    // undefined means this plan does not sell it; fall through to the free tier.
+    if (paid !== undefined) return paid
+  }
+
+  const free = await freePlanFor(audienceFor(context.subjectType))
+
+  /*
+    No free plan row at all -- a fresh database before the seed has run, or a
+    seed that failed. "Everybody has it" is the safe end of that failure: the
+    alternative is an outage that looks, to every free user, exactly like their
+    features being taken away, which is the one outcome this system must never
+    produce by accident.
+  */
+  if (!free) return null
+
+  const allowed = allowanceOf(free.entitlements, feature)
+  return allowed === undefined ? 0 : allowed
+}
+
+/**
+ * Every feature's allowance in one pass.
+ *
+ * The per-feature path would re-read the gate set and both plans for each of
+ * the six keys. This reads each once, which matters because the client asks
+ * for all of them on every app open.
+ */
+export async function allowancesFor(
+  context: EntitlementContext,
+): Promise<Record<FeatureKey, number | null>> {
+  const [gated, plan, free] = await Promise.all([
+    gatedFeatures(),
+    livePlanFor(context),
+    freePlanFor(audienceFor(context.subjectType)),
+  ])
+
+  const answer = {} as Record<FeatureKey, number | null>
+  for (const key of FEATURE_KEYS) {
+    if (!gated.has(key)) {
+      answer[key] = null
+      continue
+    }
+
+    const paid = allowanceOf(plan?.entitlements, key)
+    if (paid !== undefined) {
+      answer[key] = paid
+      continue
+    }
+
+    // Same reasoning as allowanceFor: a missing free plan must not read as
+    // "everything has been taken away".
+    if (!free) {
+      answer[key] = null
+      continue
+    }
+
+    const allowed = allowanceOf(free.entitlements, key)
+    answer[key] = allowed === undefined ? 0 : allowed
+  }
+  return answer
+}
+
+/**
+ * The answer for every feature at once, as booleans.
+ *
+ * Kept for callers that only need to know whether a thing is reachable -- the
+ * client's feature flags, chiefly. Anything enforcing a count wants
+ * `allowancesFor` instead.
  */
 export async function entitlementsFor(
   context: EntitlementContext,
 ): Promise<Record<FeatureKey, boolean>> {
-  const [gated, held] = await Promise.all([gatedFeatures(), subscribedFeatures(context)])
+  const limits = await allowancesFor(context)
 
   const answer = {} as Record<FeatureKey, boolean>
   for (const key of FEATURE_KEYS) {
-    answer[key] = !gated.has(key) || held.has(key)
+    const limit = limits[key]
+    answer[key] = limit === null || limit > 0
   }
   return answer
 }
@@ -108,18 +228,21 @@ export async function entitlementsFor(
 export async function clientLimitsFor(
   context: EntitlementContext,
 ): Promise<{ offlineBooks: number | null }> {
-  const unlimited = await may(context, 'reader.offlineDownloads')
   // null means no ceiling, which is also what an ungated feature returns.
-  return { offlineBooks: unlimited ? null : FREE_OFFLINE_BOOKS }
+  return { offlineBooks: await allowanceFor(context, 'reader.offlineDownloads') }
 }
 
-/** One feature, for a guard at the top of a controller. */
+/**
+ * One feature, for a guard at the top of a controller.
+ *
+ * True when there is any allowance at all. For a switch that is the whole
+ * question; for an amount it means "may use this, up to a number" -- so a
+ * caller enforcing a count wants `allowanceFor`, not this. Keeping both means
+ * the switch call sites stay one line and the counting ones stay honest.
+ */
 export async function may(context: EntitlementContext, feature: FeatureKey): Promise<boolean> {
-  const gated = await gatedFeatures()
-  if (!gated.has(feature)) return true
-
-  const held = await subscribedFeatures(context)
-  return held.has(feature)
+  const limit = await allowanceFor(context, feature)
+  return limit === null || limit > 0
 }
 
 /**
@@ -140,7 +263,7 @@ export async function subscriptionSummary(context: EntitlementContext) {
   if (!subscription) return { subscribed: false as const }
 
   const plan = await Plan.findById(subscription.plan)
-    .select('name interval amountMinor currency features')
+    .select('name interval amountMinor currency entitlements')
     .lean()
 
   return {
@@ -150,6 +273,7 @@ export async function subscriptionSummary(context: EntitlementContext) {
     interval: plan?.interval,
     amountMinor: plan?.amountMinor,
     currency: plan?.currency,
+    entitlements: plan?.entitlements ?? [],
     currentPeriodEnd: subscription.currentPeriodEnd,
     // Present only while a renewal is outstanding, which is when it matters.
     graceUntil: subscription.graceUntil,

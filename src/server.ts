@@ -28,6 +28,7 @@ import billingRoutes from './routes/billing.route.js'
 import { startReconciliation } from './services/billing/reconcile.js'
 import { seedLegacyGates } from './services/billing/seedGates.js'
 import { seedAdminRoles } from './services/seedAdminRoles.js'
+import { migratePlanEntitlements, seedFreePlans } from './services/seedFreePlans.js'
 import { emailConfiguration } from './services/email.js'
 
 dotenv.config()
@@ -113,6 +114,14 @@ app.listen(PORT, async () => {
   */
   await seedLegacyGates()
   await seedAdminRoles()
+  /*
+    Order matters between these two. The migration gives existing paid plans
+    their entitlements; the seed creates the free tier those plans fall back
+    to. Running the seed first would be harmless but reads backwards -- fix
+    what exists, then add what is missing.
+  */
+  await migratePlanEntitlements()
+  await seedFreePlans()
   // The net under the webhook: every pending payment is asked about directly.
   startReconciliation()
 

@@ -6,8 +6,7 @@ import Book from '../models/Books.js'
 import GroupProgress from '../models/groupProgress.js'
 import Community from '../models/community.js'
 import {
-  allowed,
-  FREE_GROUPS_PER_COMMUNITY,
+  ceilingFor,
   refusePayment,
 } from '../services/billing/gates.js'
 import CommunityMember, { can } from '../models/communityMember.js'
@@ -121,16 +120,35 @@ export const createGroup = async (req: Request, res: Response) => {
         it is maintained on every create and delete, and a group list is the
         one thing this community screen already pays to keep accurate.
 
-        `allowed` answers true while the feature is ungated, which is how it
-        ships, so this changes nothing until somebody decides to charge.
+        The count is denormalised on the community and maintained on every
+        create and delete, so this costs one small read rather than a count
+        over the groups collection.
       */
-      if (!(await allowed({ subjectType: 'community', subject: communityId }, 'communities.unlimitedGroups'))) {
+      const ceiling = await ceilingFor(
+        { subjectType: 'community', subject: communityId },
+        'communities.unlimitedGroups',
+      )
+
+      /*
+        null is no ceiling, which is what an ungated feature returns -- so this
+        stays inert until somebody decides to charge, exactly as before.
+
+        Checked at creation only. A community that drops to a smaller plan
+        keeps every group it already has and simply cannot add another until
+        it is back under; nothing here sweeps or hides what exists.
+      */
+      if (ceiling !== null) {
         const current = await Community.findById(communityId).select('groupCount').lean()
-        if ((current?.groupCount ?? 0) >= FREE_GROUPS_PER_COMMUNITY) {
+        const have = current?.groupCount ?? 0
+
+        if (have >= ceiling) {
           return refusePayment(
             res,
             'communities.unlimitedGroups',
-            `A free community can run ${FREE_GROUPS_PER_COMMUNITY} reading groups at once. Upgrade for as many as you like, or finish one first.`,
+            ceiling === 0
+              ? 'Reading groups are part of a paid plan. Upgrade this community to start one.'
+              : `This community's plan allows ${ceiling} reading group${ceiling === 1 ? '' : 's'} at once, and it has ${have}. Finish one first, or upgrade.`,
+            ceiling,
           )
         }
       }

@@ -1,7 +1,7 @@
 import mongoose, { Schema, Document, Model, Types } from 'mongoose'
 
 import { type CurrencyCode, SUPPORTED_CURRENCIES } from './money.js'
-import { FEATURE_KEYS, type FeatureKey } from './feature.js'
+import { FEATURE_KEYS, FEATURE_KIND, type FeatureKey } from './feature.js'
 
 /**
  * A plan an administrator created, and the Flutterwave plan behind it.
@@ -21,6 +21,29 @@ import { FEATURE_KEYS, type FeatureKey } from './feature.js'
 export type PlanAudience = 'reader' | 'community'
 export type PlanInterval = 'monthly' | 'quarterly' | 'yearly'
 
+/**
+ * Paid, or the free tier.
+ *
+ * The free tier used to be three constants in `gates.ts`, which meant raising
+ * the free group count was a code change, a review and a deploy. It is a plan
+ * now -- one per audience, never sold, never sent to Flutterwave -- so that
+ * exactly one thing in the system answers "what does this subject get?".
+ */
+export type PlanKind = 'free' | 'paid'
+
+/**
+ * One feature on a plan, and how much of it.
+ *
+ * `limit: null` means no ceiling. For a switch feature the limit is always
+ * null and simply being listed is what turns it on, so there is never a `0`
+ * sitting in the database meaning "off" -- absence means off, which is the
+ * one reading that cannot be mistyped into the opposite.
+ */
+export interface PlanEntitlement {
+  feature: FeatureKey
+  limit: number | null
+}
+
 /** What Flutterwave calls these intervals. Their vocabulary, mapped once. */
 export const FLW_INTERVAL: Record<PlanInterval, string> = {
   monthly: 'monthly',
@@ -35,8 +58,19 @@ export interface IPlan extends Document {
   interval: PlanInterval
   amountMinor: number
   currency: CurrencyCode
-  /** What a subscriber on this plan may reach. */
-  features: FeatureKey[]
+  kind: PlanKind
+  /** What a subscriber on this plan may reach, and how much of each. */
+  entitlements: PlanEntitlement[]
+  /**
+   * The old shape: a flat list with no amounts.
+   *
+   * Kept on the document so the migration that filled `entitlements` from it
+   * is auditable, and never read. Removing the field would discard the only
+   * record of what a plan granted before limits existed.
+   *
+   * @deprecated read `entitlements`
+   */
+  features?: FeatureKey[]
   /**
    * The payment plan id at Flutterwave. Absent until it has been created
    * there, which is what keeps a half-made plan from being sold.
@@ -45,7 +79,7 @@ export interface IPlan extends Document {
   /** Visible to buyers. An archived plan keeps serving its subscribers. */
   active: boolean
   archivedAt?: Date
-  createdBy: Types.ObjectId
+  createdBy?: Types.ObjectId
   createdAt: Date
   updatedAt: Date
 }
@@ -56,21 +90,111 @@ const planSchema = new Schema<IPlan>(
     description: { type: String, trim: true, maxlength: 400 },
     audience: { type: String, required: true, enum: ['reader', 'community'] },
     interval: { type: String, required: true, enum: ['monthly', 'quarterly', 'yearly'] },
-    // Integer minor units. A price of zero is not a plan; use feature gating.
-    amountMinor: { type: Number, required: true, min: 1 },
+    kind: { type: String, required: true, enum: ['free', 'paid'], default: 'paid' },
+    /*
+      Integer minor units. Only the free tier may be zero, and it is zero by
+      definition rather than by price -- a paid plan at zero would be sent to
+      Flutterwave to charge nothing, forever.
+    */
+    amountMinor: { type: Number, required: true, min: 0 },
     currency: { type: String, required: true, enum: SUPPORTED_CURRENCIES },
+    entitlements: {
+      type: [
+        {
+          _id: false,
+          feature: { type: String, required: true, enum: FEATURE_KEYS as unknown as string[] },
+          // null is unlimited. Negative would be a ceiling nobody can satisfy.
+          limit: { type: Number, default: null, min: 0 },
+        },
+      ],
+      default: [],
+    },
     features: [{ type: String, enum: FEATURE_KEYS as unknown as string[] }],
     flwPlanId: { type: String, index: true },
     active: { type: Boolean, default: true },
     archivedAt: { type: Date },
-    createdBy: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+    /*
+      Required on anything an administrator made, absent on the seeded free
+      tier -- nobody created that one, the system did. Conditional rather than
+      simply optional: a paid plan with no author would lose the only record
+      of who put a price in front of customers.
+    */
+    createdBy: {
+      type: Schema.Types.ObjectId,
+      ref: 'User',
+      required(this: IPlan) {
+        return this.kind !== 'free'
+      },
+    },
   },
   { timestamps: true },
 )
 
+/*
+  A paid plan costs something; the free tier costs nothing, by definition
+  rather than by price. Written as a hook rather than a field validator
+  because Mongoose runs field validators with `this` bound to either the
+  document or the query, and a rule that has to read a sibling field is only
+  correct in the first case.
+*/
+planSchema.pre('validate', function enforcePriceMatchesKind() {
+  if (this.kind === 'free' && this.amountMinor !== 0) {
+    throw new Error('The free plan costs nothing. Set amountMinor to 0.')
+  }
+  if (this.kind !== 'free' && this.amountMinor < 1) {
+    throw new Error('A paid plan costs at least one minor unit.')
+  }
+})
+
 // The buyer-facing list: active plans for one audience, cheapest first.
 planSchema.index({ audience: 1, active: 1, amountMinor: 1 })
+
+/*
+  Exactly one free plan per audience. Two would mean the fallback depends on
+  which one a query happened to reach first, and the cheapest way to find that
+  out is a customer reporting the wrong limit.
+*/
+planSchema.index(
+  { audience: 1, kind: 1 },
+  { unique: true, partialFilterExpression: { kind: 'free' } },
+)
+
+/**
+ * How much of one feature a set of entitlements grants.
+ *
+ * A free function over the array rather than a document method, because every
+ * caller that matters reads plans with `.lean()` for speed -- and a method
+ * that silently does not exist on the object you actually have is a worse
+ * bug than no method at all.
+ *
+ * `undefined` means the plan does not include the feature, which the caller
+ * must tell apart from `null` (included, no ceiling). Collapsing those two
+ * into 0 would make "not sold here" indistinguishable from "sold, but none".
+ */
+export function allowanceOf(
+  entitlements: PlanEntitlement[] | undefined,
+  feature: FeatureKey,
+): number | null | undefined {
+  const row = (entitlements ?? []).find((item) => item.feature === feature)
+  if (!row) return undefined
+  // A switch is on or absent; a stored number on one would mean nothing.
+  return FEATURE_KIND[feature] === 'switch' ? null : (row.limit ?? null)
+}
 
 const Plan: Model<IPlan> = mongoose.model<IPlan>('Plan', planSchema)
 
 export default Plan
+
+/**
+ * Which audience's plans apply to a subject.
+ *
+ * One line, exported, because getting it wrong is not hypothetical: an earlier
+ * version compared a plan's audience (`'reader'`) against a payer type
+ * (`'user'`) and every reader plan was quietly unbuyable, since those two
+ * strings are never equal. It took a real checkout to find. Two vocabularies
+ * meeting in one place beats the same comparison written out at four call
+ * sites, three of which will be updated when the words change.
+ */
+export function audienceFor(subjectType: 'user' | 'community'): PlanAudience {
+  return subjectType === 'community' ? 'community' : 'reader'
+}

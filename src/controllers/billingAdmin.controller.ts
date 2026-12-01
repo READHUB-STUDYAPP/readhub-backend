@@ -1,8 +1,19 @@
 import type { Request, Response } from 'express'
 import { Types } from 'mongoose'
 
-import FeatureSetting, { FEATURE_KEYS, FEATURE_LABELS, type FeatureKey } from '../models/feature.js'
-import Plan, { FLW_INTERVAL, type PlanAudience, type PlanInterval } from '../models/plan.js'
+import FeatureSetting, {
+  FEATURE_KEYS,
+  FEATURE_KIND,
+  FEATURE_LABELS,
+  FEATURE_UNIT,
+  type FeatureKey,
+} from '../models/feature.js'
+import Plan, {
+  FLW_INTERVAL,
+  type PlanAudience,
+  type PlanEntitlement,
+  type PlanInterval,
+} from '../models/plan.js'
 import PaymentIntent from '../models/paymentIntent.js'
 import Payment from '../models/payment.js'
 import User from '../models/User.js'
@@ -12,6 +23,7 @@ import { isSupportedCurrency } from '../models/money.js'
 import { createPaymentPlan, deactivatePaymentPlan } from '../services/billing/flutterwave.js'
 import { reconcilePayments } from '../services/billing/reconcile.js'
 import { audit } from '../services/audit.js'
+import { forgetFreePlans } from '../services/billing/entitlements.js'
 import BillingSwitch, {
   acceptingPayments,
   BILLING_SWITCH_KEY,
@@ -82,6 +94,74 @@ export const adminListPlans = async (_req: Request, res: Response) => {
  * administrator, invisible to buyers, and retryable. The opposite order would
  * leave a chargeable plan at the provider that we have no record of.
  */
+/**
+ * Reads the entitlements off a request body, or says why it cannot.
+ *
+ * Accepts the old flat `features: ['a','b']` shape as well, mapping each key
+ * to no ceiling -- which is exactly what including a feature used to mean, so
+ * a client that has not been updated keeps working and keeps meaning the same
+ * thing.
+ *
+ * A switch always stores `null`. Letting a number land on one would put a
+ * figure in the database that nothing reads, and the first person to find it
+ * would reasonably assume it did something.
+ */
+function parseEntitlements(
+  body: Record<string, unknown>,
+): { ok: true; value: PlanEntitlement[] } | { ok: false; message: string } {
+  const raw = body?.entitlements
+
+  if (raw === undefined) {
+    if (!Array.isArray(body?.features)) return { ok: true, value: [] }
+    const keys = body.features as string[]
+    const unknown = keys.find((key) => !FEATURE_KEYS.includes(key as FeatureKey))
+    if (unknown) return { ok: false, message: `Unknown feature: ${unknown}` }
+    return {
+      ok: true,
+      value: keys.map((key) => ({ feature: key as FeatureKey, limit: null })),
+    }
+  }
+
+  if (!Array.isArray(raw)) return { ok: false, message: 'Entitlements must be a list' }
+
+  const seen = new Set<string>()
+  const value: PlanEntitlement[] = []
+
+  for (const item of raw as Record<string, unknown>[]) {
+    const feature = String(item?.feature ?? '') as FeatureKey
+    if (!FEATURE_KEYS.includes(feature)) {
+      return { ok: false, message: `Unknown feature: ${feature || '(blank)'}` }
+    }
+    if (seen.has(feature)) {
+      return { ok: false, message: `${feature} is listed twice` }
+    }
+    seen.add(feature)
+
+    if (FEATURE_KIND[feature] === 'switch') {
+      value.push({ feature, limit: null })
+      continue
+    }
+
+    const limit = item?.limit
+    // null, or absent, is unlimited.
+    if (limit === null || limit === undefined || limit === '') {
+      value.push({ feature, limit: null })
+      continue
+    }
+
+    const parsed = Number(limit)
+    if (!Number.isInteger(parsed) || parsed < 0) {
+      return {
+        ok: false,
+        message: `${FEATURE_LABELS[feature]?.label ?? feature} needs a whole number of none or more, or no limit at all.`,
+      }
+    }
+    value.push({ feature, limit: parsed })
+  }
+
+  return { ok: true, value }
+}
+
 export const adminCreatePlan = async (req: Request, res: Response) => {
   try {
     if (!req.user?.id) return res.status(401).json({ message: 'Unauthorized' })
@@ -91,7 +171,7 @@ export const adminCreatePlan = async (req: Request, res: Response) => {
     const interval = param(req.body?.interval) as PlanInterval
     const amountMinor = Number(req.body?.amountMinor)
     const currency = param(req.body?.currency)
-    const features = Array.isArray(req.body?.features) ? req.body.features : []
+    const entitlements = parseEntitlements(req.body ?? {})
 
     if (!name) return res.status(400).json({ message: 'A plan needs a name' })
     if (!['reader', 'community'].includes(audience)) {
@@ -107,10 +187,7 @@ export const adminCreatePlan = async (req: Request, res: Response) => {
       return res.status(400).json({ message: 'Unsupported currency' })
     }
 
-    const unknown = features.filter((key: string) => !FEATURE_KEYS.includes(key as FeatureKey))
-    if (unknown.length) {
-      return res.status(400).json({ message: `Unknown feature: ${unknown[0]}` })
-    }
+    if (!entitlements.ok) return res.status(400).json({ message: entitlements.message })
 
     const plan = await Plan.create({
       name,
@@ -119,7 +196,8 @@ export const adminCreatePlan = async (req: Request, res: Response) => {
       interval,
       amountMinor,
       currency,
-      features,
+      kind: 'paid',
+      entitlements: entitlements.value,
       active: true,
       createdBy: new Types.ObjectId(req.user.id),
     })
@@ -160,7 +238,7 @@ export const adminCreatePlan = async (req: Request, res: Response) => {
         currency: plan.currency,
         interval: plan.interval,
         audience: plan.audience,
-        features: plan.features,
+        entitlements: plan.entitlements,
       },
     })
 
@@ -214,6 +292,12 @@ export const adminUpdatePlan = async (req: Request, res: Response) => {
     const plan = await Plan.findById(param(req.params.planId))
     if (!plan) return res.status(404).json({ message: 'No such plan' })
 
+    if (req.body?.kind !== undefined && String(req.body.kind) !== plan.kind) {
+      return res.status(409).json({
+        message: 'A plan cannot change between free and paid. Create the one you want instead.',
+      })
+    }
+
     for (const locked of ['amountMinor', 'currency', 'interval'] as const) {
       if (req.body?.[locked] !== undefined && String(req.body[locked]) !== String(plan[locked])) {
         return res.status(409).json({
@@ -227,21 +311,24 @@ export const adminUpdatePlan = async (req: Request, res: Response) => {
     if (req.body?.description !== undefined) {
       plan.description = String(req.body.description).trim() || undefined
     }
-    if (Array.isArray(req.body?.features)) {
-      const unknown = req.body.features.filter(
-        (key: string) => !FEATURE_KEYS.includes(key as FeatureKey),
-      )
-      if (unknown.length) return res.status(400).json({ message: `Unknown feature: ${unknown[0]}` })
-      plan.features = req.body.features
+    if (req.body?.entitlements !== undefined || Array.isArray(req.body?.features)) {
+      const parsed = parseEntitlements(req.body ?? {})
+      if (!parsed.ok) return res.status(400).json({ message: parsed.message })
+      plan.entitlements = parsed.value
     }
 
     await plan.save()
+
+    // The free tier is cached for a few seconds behind every permission check
+    // in the app. An administrator who just raised a limit should see it take
+    // effect before they have finished reading the confirmation.
+    if (plan.kind === 'free') forgetFreePlans()
 
     await audit(req, {
       category: 'privileged',
       action: 'plan.updated',
       target: { type: 'plan', id: plan._id, label: plan.name },
-      metadata: { name: plan.name, features: plan.features },
+      metadata: { name: plan.name, entitlements: plan.entitlements },
     })
 
     return res.json(plan)
@@ -260,6 +347,19 @@ export const adminArchivePlan = async (req: Request, res: Response) => {
   try {
     const plan = await Plan.findById(param(req.params.planId))
     if (!plan) return res.status(404).json({ message: 'No such plan' })
+
+    /*
+      The free tier is not a product and cannot be withdrawn. Archiving it
+      would leave `allowanceFor` with no row to fall back to, and its answer
+      for a missing free plan is "no ceiling" -- so the panel's archive button
+      would silently hand every free account unlimited everything.
+    */
+    if (plan.kind === 'free') {
+      return res.status(409).json({
+        message:
+          'The free tier cannot be archived. Set its limits to zero if you want to close it off.',
+      })
+    }
 
     plan.active = false
     plan.archivedAt = new Date()
@@ -292,7 +392,7 @@ export const adminListFeatures = async (_req: Request, res: Response) => {
   try {
     const [settings, plans] = await Promise.all([
       FeatureSetting.find({}).lean(),
-      Plan.find({ active: true }).select('name features audience').lean(),
+      Plan.find({ active: true }).select('name entitlements audience kind').lean(),
     ])
     const gated = new Map(settings.map((row) => [row.key, row.gated]))
 
@@ -300,12 +400,21 @@ export const adminListFeatures = async (_req: Request, res: Response) => {
       FEATURE_KEYS.map((key) => ({
         key,
         ...FEATURE_LABELS[key],
+        kind: FEATURE_KIND[key],
+        unit: FEATURE_UNIT[key],
         gated: gated.get(key) ?? false,
         // So an administrator can see what gating this would actually cost
-        // people, before they do it.
+        // people, before they do it -- including what the free tier still
+        // leaves them, which is the difference between "fewer" and "none".
         includedIn: plans
-          .filter((plan) => (plan.features ?? []).includes(key))
-          .map((plan) => ({ id: plan._id, name: plan.name, audience: plan.audience })),
+          .filter((plan) => (plan.entitlements ?? []).some((row) => row.feature === key))
+          .map((plan) => ({
+            id: plan._id,
+            name: plan.name,
+            audience: plan.audience,
+            kind: plan.kind,
+            limit: (plan.entitlements ?? []).find((row) => row.feature === key)?.limit ?? null,
+          })),
       })),
     )
   } catch (error) {
@@ -332,7 +441,8 @@ export const adminSetFeatureGate = async (req: Request, res: Response) => {
     if (gated) {
       const sellable = await Plan.countDocuments({
         active: true,
-        features: key,
+        kind: 'paid',
+        'entitlements.feature': key,
         flwPlanId: { $exists: true },
       })
       if (sellable === 0) {
@@ -356,7 +466,12 @@ export const adminSetFeatureGate = async (req: Request, res: Response) => {
       it, so the entry records which plans could still sell it at the time --
       the question anybody reviewing this decision will ask first.
     */
-    const sellers = await Plan.find({ active: true, features: key, flwPlanId: { $exists: true } })
+    const sellers = await Plan.find({
+      active: true,
+      kind: 'paid',
+      'entitlements.feature': key,
+      flwPlanId: { $exists: true },
+    })
       .select('name')
       .lean()
 
