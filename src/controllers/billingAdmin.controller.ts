@@ -441,7 +441,10 @@ export const adminSetFeatureGate = async (req: Request, res: Response) => {
     if (gated) {
       const sellable = await Plan.countDocuments({
         active: true,
-        kind: 'paid',
+        // `$ne: 'free'` rather than `'paid'`, so a plan the backfill has not
+        // reached yet still counts. Refusing to gate because a field is
+        // missing would be a data migration deciding product policy.
+        kind: { $ne: 'free' },
         'entitlements.feature': key,
         flwPlanId: { $exists: true },
       })
@@ -468,7 +471,7 @@ export const adminSetFeatureGate = async (req: Request, res: Response) => {
     */
     const sellers = await Plan.find({
       active: true,
-      kind: 'paid',
+      kind: { $ne: 'free' },
       'entitlements.feature': key,
       flwPlanId: { $exists: true },
     })

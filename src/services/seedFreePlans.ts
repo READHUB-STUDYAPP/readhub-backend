@@ -54,6 +54,24 @@ const LEGACY_FREE: Record<PlanAudience, PlanEntitlement[]> = {
   community: [{ feature: 'communities.unlimitedGroups', limit: 3 }],
 }
 
+/**
+ * What a *paid* plan granted before limits existed.
+ *
+ * Not `null` across the board, which was the first guess and was wrong. For
+ * groups and offline downloads, including the feature really did mean no
+ * ceiling -- the old code checked `may()` and then imposed nothing. For
+ * buddies it did not: `may()` true routed through `buddyLimits` to a PREMIUM
+ * constant of ten. Migrating that to unlimited would quietly hand every
+ * existing subscriber more than they were sold, and leave an administrator
+ * reading "no limit" on a plan that never meant it.
+ *
+ * Caught on staging by asking a subscribed reader what their limits actually
+ * were, which is the only question that would have exposed it.
+ */
+const LEGACY_PAID: Partial<Record<FeatureKey, number | null>> = {
+  'buddies.extraActivePairs': 10,
+}
+
 const AUDIENCES: PlanAudience[] = ['reader', 'community']
 
 /** Names shown in the panel. An administrator has to recognise these rows. */
@@ -71,6 +89,28 @@ const FREE_PLAN_NAMES: Record<PlanAudience, string> = {
  */
 export async function migratePlanEntitlements(): Promise<void> {
   try {
+    /*
+      Give pre-existing plans a `kind`.
+
+      Mongoose applies a schema default when a document is created, never to
+      rows already in the collection -- so every plan that predates this field
+      has `kind: undefined`, not `'paid'`. Harmless in the checks written as
+      `kind === 'free'`, and not harmless at all in the one written as
+      `kind: 'paid'`: the gating guard counts sellable plans that way, so
+      gating a feature would be refused with "no plan on sale includes this"
+      while a plan selling it sat right there.
+
+      Caught on staging by reading what the API actually returned. A deploy
+      that goes green proves the code shipped, not that the data matches it.
+    */
+    const typed = await Plan.updateMany(
+      { kind: { $exists: false } },
+      { $set: { kind: 'paid' } },
+    )
+    if (typed.modifiedCount) {
+      console.log('[billing] typed pre-existing plans as paid', { count: typed.modifiedCount })
+    }
+
     const stale = await Plan.find({
       $or: [{ entitlements: { $exists: false } }, { entitlements: { $size: 0 } }],
       features: { $exists: true, $ne: [] },
@@ -87,8 +127,11 @@ export async function migratePlanEntitlements(): Promise<void> {
         .filter((feature) => feature in FEATURE_KIND)
         .map((feature) => ({
           feature,
-          // Including a feature used to mean no ceiling. It still does.
-          limit: null,
+          /*
+            What this feature actually granted on a paid plan before limits.
+            Usually no ceiling; see LEGACY_PAID for the one that was not.
+          */
+          limit: LEGACY_PAID[feature] ?? null,
         }))
 
       await Plan.updateOne({ _id: plan._id }, { $set: { entitlements } })
