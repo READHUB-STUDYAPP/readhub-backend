@@ -18,7 +18,7 @@ import {
   listAuditLog,
 } from '../controllers/auditAdmin.controller.js'
 import { authenticate } from '../middlewares/auth.middleware.js'
-import { requireAdmin } from '../middlewares/rbac.js'
+import { requireAdmin, requireCapability } from '../middlewares/rbac.js'
 import {
   getMe,
   inviteAdmin,
@@ -100,7 +100,7 @@ router.get('/me', getMe)
  *       400: { description: Invalid email }
  *       409: { description: User is already an admin }
  */
-router.post('/invite', inviteAdmin)
+router.post('/invite', requireCapability('admins.manage'), inviteAdmin)
 
 /**
  * @swagger
@@ -112,7 +112,7 @@ router.post('/invite', inviteAdmin)
  *     responses:
  *       200: { description: Pending invites }
  */
-router.get('/invites', listInvites)
+router.get('/invites', requireCapability('admins.manage'), listInvites)
 
 /**
  * @swagger
@@ -174,17 +174,17 @@ router.get('/billing/overview', adminBillingOverview)
 
 // The kill switch. New checkouts only -- renewals and cancelling continue.
 router.get('/billing/switch', adminGetBillingSwitch)
-router.patch('/billing/switch', adminSetBillingSwitch)
-router.post('/billing/reconcile', adminReconcileNow)
+router.patch('/billing/switch', requireCapability('billing.switch'), adminSetBillingSwitch)
+router.post('/billing/reconcile', requireCapability('billing.reconcile'), adminReconcileNow)
 
 router.get('/billing/plans', adminListPlans)
-router.post('/billing/plans', adminCreatePlan)
-router.patch('/billing/plans/:planId', adminUpdatePlan)
-router.post('/billing/plans/:planId/retry-setup', adminRetryPlanSetup)
-router.delete('/billing/plans/:planId', adminArchivePlan)
+router.post('/billing/plans', requireCapability('billing.plans'), adminCreatePlan)
+router.patch('/billing/plans/:planId', requireCapability('billing.plans'), adminUpdatePlan)
+router.post('/billing/plans/:planId/retry-setup', requireCapability('billing.plans'), adminRetryPlanSetup)
+router.delete('/billing/plans/:planId', requireCapability('billing.plans'), adminArchivePlan)
 
 router.get('/billing/features', adminListFeatures)
-router.patch('/billing/features/:featureKey', adminSetFeatureGate)
+router.patch('/billing/features/:featureKey', requireCapability('billing.gating'), adminSetFeatureGate)
 
 /* -------------------------------------------------------------- audit log */
 
@@ -195,8 +195,8 @@ router.patch('/billing/features/:featureKey', adminSetFeatureGate)
   one: the value of this collection rests entirely on an administrator being
   unable to tidy it afterwards.
 */
-router.get('/audit', listAuditLog)
-router.get('/audit/filters', auditFilters)
-router.get('/audit/summary', auditSummary)
+router.get('/audit', requireCapability('audit.read'), listAuditLog)
+router.get('/audit/filters', requireCapability('audit.read'), auditFilters)
+router.get('/audit/summary', requireCapability('audit.read'), auditSummary)
 
 export default router

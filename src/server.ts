@@ -27,6 +27,7 @@ import moderationRoutes from './routes/moderation.route.js'
 import billingRoutes from './routes/billing.route.js'
 import { startReconciliation } from './services/billing/reconcile.js'
 import { seedLegacyGates } from './services/billing/seedGates.js'
+import { seedAdminRoles } from './services/seedAdminRoles.js'
 import { emailConfiguration } from './services/email.js'
 
 dotenv.config()
@@ -111,6 +112,7 @@ app.listen(PORT, async () => {
     free account being handed the paid limits.
   */
   await seedLegacyGates()
+  await seedAdminRoles()
   // The net under the webhook: every pending payment is asked about directly.
   startReconciliation()
 

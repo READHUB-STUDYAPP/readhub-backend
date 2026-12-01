@@ -1,3 +1,4 @@
+import type { AdminRole } from './adminRole.js'
 import mongoose, { Schema, Document, Model } from 'mongoose'
 
 export type UserRole = 'user' | 'admin'
@@ -11,6 +12,14 @@ export interface IUser extends Document {
   appleId?: string
   provider: ('local' | 'google' | 'apple')[]
   role: UserRole
+  /**
+   * Which kind of administrator, when `role` is 'admin'.
+   *
+   * Separate from `role` on purpose: every existing check reads `role` and
+   * keeps working untouched, so a change to what admins may do is not also a
+   * change to who is authenticated. Meaningless on an ordinary reader.
+   */
+  adminRole?: AdminRole
   /** @deprecated Superseded by refreshTokens; kept so sessions issued before
    * the change keep working until they expire. */
   refreshToken?: string
@@ -51,6 +60,15 @@ const userSchema = new Schema<IUser>(
       type: String,
       enum: ['user', 'admin'],
       default: 'user',
+      index: true,
+    },
+    /*
+      Which kind of administrator. No default: an ordinary reader has none,
+      and a default here would quietly hand one to every account created.
+    */
+    adminRole: {
+      type: String,
+      enum: ['owner', 'manager', 'support'],
       index: true,
     },
     // One token per signed-in device. A single field meant each login
