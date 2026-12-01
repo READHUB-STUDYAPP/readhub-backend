@@ -1,0 +1,154 @@
+import Plan, { type PlanAudience, type PlanEntitlement } from '../models/plan.js'
+import { FEATURE_KIND, type FeatureKey } from '../models/feature.js'
+import { forgetFreePlans } from './billing/entitlements.js'
+
+/**
+ * Turns the free tier from three constants into two editable rows.
+ *
+ * Before this, what a free account got lived in `gates.ts` as
+ * FREE_GROUPS_PER_COMMUNITY, FREE_STATS_DAYS and FREE_OFFLINE_BOOKS. Raising
+ * the free group count from three to five was a code change, a review, a
+ * merge and a deploy -- for a number whose whole purpose is to be tuned while
+ * watching how people respond to it.
+ *
+ * Two jobs here, both of which only ever fill a blank:
+ *
+ *   `migratePlanEntitlements` gives existing paid plans the new shape. Before
+ *   limits, a plan either included a feature or did not, and including it
+ *   meant no ceiling -- so every migrated row gets `limit: null`. That is not
+ *   a guess about what was meant; it is precisely what the old code did, and
+ *   it means nobody's access changes on the deploy that ships this.
+ *
+ *   `seedFreePlans` creates the free plan for each audience, carrying exactly
+ *   the numbers the constants held. Same reasoning: the free tier on the day
+ *   after this deploy is the free tier on the day before it.
+ *
+ * Both run on every boot and neither overwrites a decision a person has made.
+ * An administrator who raises the free group count to five does not find it
+ * back at three after a restart -- which is the difference between a migration
+ * and a policy that reasserts itself every time the process cycles.
+ */
+
+/**
+ * The free tier as it stood when it lived in code.
+ *
+ * Kept here, named, rather than inlined into the seed: this is a historical
+ * record of what free meant before anyone could edit it, and the numbers would
+ * otherwise be unrecoverable once the first administrator changes one.
+ */
+const LEGACY_FREE: Record<PlanAudience, PlanEntitlement[]> = {
+  /*
+    `buddies.extraActivePairs` at 1 is the old FREE_LIMITS.activeBuddies: one
+    buddy is the relationship the MVP was testing. `reader.offlineDownloads`
+    at 3 is FREE_OFFLINE_BOOKS.
+
+    The two switches are absent, which means off -- matching the old code,
+    where a free account got neither advanced filters nor lifetime statistics.
+  */
+  reader: [
+    { feature: 'buddies.extraActivePairs', limit: 1 },
+    { feature: 'reader.offlineDownloads', limit: 3 },
+  ],
+
+  // FREE_GROUPS_PER_COMMUNITY. Custom covers were never free.
+  community: [{ feature: 'communities.unlimitedGroups', limit: 3 }],
+}
+
+const AUDIENCES: PlanAudience[] = ['reader', 'community']
+
+/** Names shown in the panel. An administrator has to recognise these rows. */
+const FREE_PLAN_NAMES: Record<PlanAudience, string> = {
+  reader: 'Free',
+  community: 'Free community',
+}
+
+/**
+ * Gives pre-limit plans the new shape, preserving exactly what they granted.
+ *
+ * Only ever fills a plan whose `entitlements` is empty. A plan an
+ * administrator has already given limits to is never touched, so this is safe
+ * to leave running on every boot forever.
+ */
+export async function migratePlanEntitlements(): Promise<void> {
+  try {
+    const stale = await Plan.find({
+      $or: [{ entitlements: { $exists: false } }, { entitlements: { $size: 0 } }],
+      features: { $exists: true, $ne: [] },
+    })
+      .select('name features entitlements')
+      .lean()
+
+    if (stale.length === 0) return
+
+    for (const plan of stale) {
+      const entitlements = ((plan.features ?? []) as FeatureKey[])
+        // A key that has since been removed from the catalogue would fail the
+        // enum on save and take the whole migration down with it.
+        .filter((feature) => feature in FEATURE_KIND)
+        .map((feature) => ({
+          feature,
+          // Including a feature used to mean no ceiling. It still does.
+          limit: null,
+        }))
+
+      await Plan.updateOne({ _id: plan._id }, { $set: { entitlements } })
+    }
+
+    console.log('[billing] gave pre-limit plans their entitlements', { count: stale.length })
+  } catch (error) {
+    /*
+      Not fatal to boot, and the failure is survivable in the right direction:
+      a plan left without entitlements grants nothing extra, so its subscribers
+      fall back to the free tier rather than silently gaining everything.
+      Loud, because somebody is paying for those plans.
+    */
+    console.error('[billing] could not migrate plan entitlements', error)
+  }
+}
+
+/**
+ * Creates the free plan for each audience if it is missing.
+ *
+ * Never updates an existing one. The unique partial index on
+ * `{audience, kind: 'free'}` is the real guarantee -- two boots racing on a
+ * cold start both see nothing and both insert, and exactly one wins.
+ */
+export async function seedFreePlans(): Promise<void> {
+  try {
+    for (const audience of AUDIENCES) {
+      const existing = await Plan.exists({ audience, kind: 'free' })
+      if (existing) continue
+
+      try {
+        await Plan.create({
+          name: FREE_PLAN_NAMES[audience],
+          description: 'What an account gets without a subscription.',
+          audience,
+          kind: 'free',
+          // Required by the schema and meaningless here: a free plan is never
+          // sold, never sent to Flutterwave, and never renews.
+          interval: 'monthly',
+          amountMinor: 0,
+          currency: 'NGN',
+          entitlements: LEGACY_FREE[audience],
+          active: true,
+        })
+        console.log('[billing] created the free plan', { audience })
+      } catch (error) {
+        // The other boot won the race. Nothing to do, and nothing wrong.
+        if ((error as { code?: number })?.code === 11000) continue
+        throw error
+      }
+    }
+
+    forgetFreePlans()
+  } catch (error) {
+    /*
+      Loud, but not fatal. `allowanceFor` treats a missing free plan as "no
+      ceiling" rather than "nothing allowed", so a failed seed shows up as
+      limits not being enforced -- never as every free user suddenly losing
+      features they had yesterday.
+    */
+    console.error('[billing] could not seed the free plans', error)
+  }
+}

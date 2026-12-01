@@ -12,6 +12,7 @@ import Plan from '../../models/plan.js'
 import Subscription from '../../models/subscription.js'
 import { linkFlutterwaveSubscription } from './lifecycle.js'
 import { auditSystem } from '../audit.js'
+import { announcePayment, announcePaymentProblem } from './notify.js'
 import { type FlwTransaction, paidAmountMinor, verifyTransaction } from './flutterwave.js'
 
 /**
@@ -437,6 +438,26 @@ export async function applyPayment(payment: IPayment): Promise<void> {
   })
 
   /*
+    Tell them. There was nothing here, and the first live payment showed what
+    that costs: the webhook could not be read, the sweep honoured the charge
+    fifty-five seconds later, and in between somebody had paid and been shown
+    nothing at all. A reader in that position pays again.
+
+    Keyed on the transaction, so the webhook and the sweep both reaching this
+    payment cannot announce it twice.
+  */
+  await announcePayment({
+    subjectType: payment.subjectType,
+    subject: String(payment.subject),
+    planName: plan.name,
+    amountMinor: payment.amountMinor,
+    currency: payment.currency,
+    renewsOn: extendedTo,
+    kind: payment.kind,
+    flwTransactionId: payment.flwTransactionId,
+  })
+
+  /*
     Find out which Flutterwave subscription is now debiting this card.
 
     After the grant, and never allowed to fail it: the customer has paid and
@@ -533,14 +554,42 @@ async function moveIntentForward(
 export async function lapseOverdueSubscriptions(): Promise<{ graced: number; expired: number }> {
   const now = new Date()
 
+  const graceUntil = addDays(now, GRACE_DAYS)
+
+  /*
+    Read before writing, so there is somebody to tell afterwards.
+
+    Only the ones that were `active` are told their payment failed. A
+    `cancelling` subscription reaching its period end is not a failed renewal
+    -- it is exactly what the subscriber asked for, and telling them we could
+    not take a payment they deliberately stopped would be alarming nonsense.
+  */
+  const aboutToGrace = await Subscription.find({
+    status: 'active',
+    currentPeriodEnd: { $lt: now },
+    graceUntil: { $exists: false },
+  })
+    .select('subjectType subject plan')
+    .populate('plan', 'name')
+    .lean()
+
   const graced = await Subscription.updateMany(
     {
       status: { $in: ['active', 'cancelling'] },
       currentPeriodEnd: { $lt: now },
       graceUntil: { $exists: false },
     },
-    { $set: { status: 'past_due', graceUntil: addDays(now, GRACE_DAYS) } },
+    { $set: { status: 'past_due', graceUntil } },
   )
+
+  for (const row of aboutToGrace) {
+    await announcePaymentProblem({
+      subjectType: row.subjectType,
+      subject: String(row.subject),
+      planName: (row.plan as unknown as { name?: string })?.name,
+      graceUntil,
+    })
+  }
 
   const expired = await Subscription.updateMany(
     { status: { $in: ['past_due', 'cancelling'] }, graceUntil: { $lt: now } },

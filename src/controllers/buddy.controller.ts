@@ -18,7 +18,7 @@ import UserReport, {
   type ReportReason,
   type ReportSurface,
 } from '../models/userReport.js'
-import { limitsFor } from '../services/buddyLimits.js'
+import { atCapacity, describeLimit, limitsFor } from '../services/buddyLimits.js'
 import {
   achievementsFor,
   checkBuddyBadges,
@@ -433,12 +433,12 @@ export const sendRequest = async (req: Request, res: Response) => {
 
     if (already) return res.status(409).json({ message: 'You are already buddies' })
 
-    if (activeBuddies >= limits.activeBuddies) {
+    if (atCapacity(activeBuddies, limits.activeBuddies)) {
       return res.status(403).json({
         message:
-          limits.tier === 'free'
+          limits.activeBuddies === 1
             ? 'You can have one reading buddy at a time. End your current one to start another.'
-            : 'You have reached your buddy limit.',
+            : `Your plan allows ${describeLimit(limits.activeBuddies)} reading buddies at once.`,
         limit: 'activeBuddies',
         limits,
       })
@@ -551,12 +551,12 @@ export const respondToRequest = async (req: Request, res: Response) => {
     const limits = await limitsFor(user, req.user.id)
     const activeBuddies = await Buddy.countDocuments({ users: req.user.id, status: 'active' })
 
-    if (activeBuddies >= limits.activeBuddies) {
+    if (atCapacity(activeBuddies, limits.activeBuddies)) {
       return res.status(403).json({
         message:
-          limits.tier === 'free'
+          limits.activeBuddies === 1
             ? 'You already have a reading buddy. End that one first to accept this.'
-            : 'You have reached your buddy limit.',
+            : `Your plan allows ${describeLimit(limits.activeBuddies)} reading buddies at once. End one to accept this.`,
         limit: 'activeBuddies',
         limits,
       })

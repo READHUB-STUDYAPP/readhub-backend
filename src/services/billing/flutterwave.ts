@@ -230,10 +230,28 @@ export interface FlwSubscription {
   status: string
 }
 
-export async function listSubscriptions(email: string): Promise<FlwOutcome<FlwSubscription[]>> {
-  return call<FlwSubscription[]>(`/subscriptions?email=${encodeURIComponent(email)}`, {
-    method: 'GET',
-  })
+/**
+ * Subscriptions, looked up every way we have.
+ *
+ * Email alone is not enough. Flutterwave bills the customer under a masked
+ * address of its own -- `ravesb_<hash>_someone@gmail.com` -- so the address we
+ * hold for a reader never matches, and the address they use is only learned
+ * from the transaction after the fact. On top of that the subscription is
+ * created asynchronously, so an immediate lookup can correctly find nothing.
+ *
+ * So: ask by email when we have one, and by payment plan as well. A plan is
+ * the one identifier we always know, because we created it.
+ */
+export async function listSubscriptions(filters: {
+  email?: string
+  planId?: string
+}): Promise<FlwOutcome<FlwSubscription[]>> {
+  const query = new URLSearchParams()
+  if (filters.email) query.set('email', filters.email)
+  if (filters.planId) query.set('plan', filters.planId)
+
+  const suffix = query.toString()
+  return call<FlwSubscription[]>(`/subscriptions${suffix ? `?${suffix}` : ''}`, { method: 'GET' })
 }
 
 export async function cancelSubscription(id: string): Promise<FlwOutcome<unknown>> {

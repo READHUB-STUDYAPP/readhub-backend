@@ -1,36 +1,23 @@
 import type { Response } from 'express'
 
 import { type FeatureKey } from '../../models/feature.js'
-import { may } from './entitlements.js'
+import { allowanceFor, may } from './entitlements.js'
 
 /**
- * What a free account gets, and what a plan lifts.
+ * Passing a gated feature, and refusing when it is not passed.
  *
- * Every number here is the *free* allowance. Paid is not "a bigger number" --
- * it is the absence of one, which is why these read as ceilings rather than as
- * a tier table. A feature that is not gated has no ceiling for anyone.
+ * The free allowances used to live here as three constants. They are rows on a
+ * seeded free plan now (`seedFreePlans`), so raising the free group count is a
+ * panel edit rather than a code change, a review and a deploy -- and so that
+ * exactly one thing in the system answers "what does this subject get?".
  *
- * Three of the four gates below are enforced on the server, at the point the
- * thing is created. The fourth is not, and is marked so: a limit on how many
- * files sit on somebody's phone cannot be enforced from here, because the
- * phone is where the files are. It is declared, the client honours it, and
- * pretending otherwise would be the kind of security that only works against
- * people who were not trying.
+ * Three of the six features are enforced on the server, at the point the thing
+ * is created. `reader.offlineDownloads` is not, and is marked so wherever it
+ * appears: a limit on how many files sit on somebody's phone cannot be
+ * enforced from here, because the phone is where the files are. It is
+ * declared, the client honours it, and pretending otherwise would be the kind
+ * of security that only works against people who were not trying.
  */
-
-/** Reading groups one free community may run at a time. */
-export const FREE_GROUPS_PER_COMMUNITY = 3
-
-/** Days of reading history a free account can see. */
-export const FREE_STATS_DAYS = 30
-
-/**
- * Books a free account may keep downloaded.
- *
- * Declared, not enforced: see the note above. Sent to the client in the
- * entitlements payload so there is one number, decided here.
- */
-export const FREE_OFFLINE_BOOKS = 3
 
 export interface GateContext {
   subjectType: 'user' | 'community'
@@ -38,16 +25,35 @@ export interface GateContext {
 }
 
 /**
- * Whether this subject may pass a gated feature.
+ * Whether this subject may pass a gated feature at all.
  *
- * `may` answers true when the feature is not gated at all, which is the state
+ * `may` answers true when the feature is not gated, which is the state
  * everything ships in -- so adding a call to this changes nothing until an
  * administrator turns the gate on. That ordering is deliberate: the
  * enforcement lands first and quietly, and the decision to charge for it
  * happens later, in the panel, by a person.
+ *
+ * For a feature that carries an amount, this only says whether the subject has
+ * any allowance at all. Use `ceilingFor` to get the number.
  */
 export async function allowed(context: GateContext, feature: FeatureKey): Promise<boolean> {
   return may(context, feature)
+}
+
+/**
+ * How many of a thing this subject may have. `null` means no ceiling.
+ *
+ * Checked at creation only, never swept over what already exists. Somebody who
+ * downgrades from a plan allowing twelve groups to one allowing ten keeps all
+ * twelve -- they simply cannot make a thirteenth until they are back under.
+ * Hiding or deleting the excess would be a billing event destroying something
+ * a person made, which no price change is worth.
+ */
+export async function ceilingFor(
+  context: GateContext,
+  feature: FeatureKey,
+): Promise<number | null> {
+  return allowanceFor(context, feature)
 }
 
 /**
@@ -56,12 +62,19 @@ export async function allowed(context: GateContext, feature: FeatureKey): Promis
  * 402 rather than 403. The caller is not forbidden -- they are a payment away,
  * and the client needs to tell those two apart to know whether to show a
  * locked door or an upgrade. `feature` is included so the client can offer the
- * right plan rather than a generic one.
+ * right plan rather than a generic one, and `limit` so it can say what the
+ * ceiling actually was instead of "you have reached your limit".
  */
 export function refusePayment(
   res: Response,
   feature: FeatureKey,
   message: string,
+  limit?: number | null,
 ): Response {
-  return res.status(402).json({ message, feature, upgradeRequired: true })
+  return res.status(402).json({
+    message,
+    feature,
+    upgradeRequired: true,
+    ...(limit === undefined ? {} : { limit }),
+  })
 }

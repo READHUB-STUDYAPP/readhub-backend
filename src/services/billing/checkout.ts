@@ -79,6 +79,15 @@ export async function startCheckout(input: {
   if (!plan || !plan.active) {
     return { ok: false, status: 404, message: 'That plan is not available' }
   }
+  /*
+    The free tier is a row, not a product. It has no Flutterwave plan behind it
+    and costs nothing, so a checkout against it would open a payment for zero
+    and then wait forever for a webhook that cannot arrive. Refused by `kind`
+    rather than by price, so a mispriced row cannot slip through.
+  */
+  if (plan.kind === 'free') {
+    return { ok: false, status: 400, message: 'The free tier is not something to buy' }
+  }
   if (payerFor(plan.audience) !== input.payerType) {
     // A community plan bought for a reader would grant against the wrong
     // subject and be impossible to reason about afterwards.

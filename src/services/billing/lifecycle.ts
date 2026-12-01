@@ -1,6 +1,8 @@
 import Payment from '../../models/payment.js'
+import Plan from '../../models/plan.js'
 import Subscription, { type ISubscription } from '../../models/subscription.js'
 import { cancelSubscription, listSubscriptions } from './flutterwave.js'
+import { announceCancellation } from './notify.js'
 
 /**
  * Stopping, and being stopped.
@@ -36,22 +38,69 @@ export async function linkFlutterwaveSubscription(
   subscription: ISubscription,
   customerEmail: string | undefined,
 ): Promise<void> {
-  if (!customerEmail || subscription.flwSubscriptionId) return
+  if (subscription.flwSubscriptionId) return
 
-  const found = await listSubscriptions(customerEmail)
+  /*
+    The plan is the identifier we can always supply, because we created it.
+    Email is the better filter when it matches, but Flutterwave bills under a
+    masked address of its own, so it often does not.
+  */
+  const plan = await Plan.findById(subscription.plan).select('flwPlanId').lean()
+  const planId = plan?.flwPlanId
+
+  if (!customerEmail && !planId) return
+
+  const found = await listSubscriptions({ email: customerEmail, planId })
   if (!found.ok) {
     // Not fatal: the sweep tries again, and the subscription works meanwhile.
-    console.warn('[billing] could not find the provider subscription yet', { customerEmail })
+    console.warn('[billing] could not reach the provider for subscriptions', {
+      planId,
+      reason: found.message,
+    })
     return
   }
 
   const rows = Array.isArray(found.data) ? found.data : []
-  const live = rows.find((candidate) => String(candidate.status).toLowerCase() === 'active')
-  if (!live?.id) return
+  const isLive = (c: { status?: string }) => String(c.status).toLowerCase() === 'active'
+
+  /*
+    Prefer an exact customer match, then fall back to the only live
+    subscription on this plan. Narrowing by plan first is what makes that
+    fallback safe: it cannot pick up somebody else's subscription to a
+    different plan, and where a plan has exactly one live subscription there
+    is nothing to confuse it with.
+  */
+  const byEmail = customerEmail
+    ? rows.find(
+        (c) =>
+          isLive(c) &&
+          String(c.customer?.customer_email ?? '').toLowerCase() === customerEmail.toLowerCase(),
+      )
+    : undefined
+
+  const onPlan = rows.filter(isLive)
+  const live = byEmail ?? (onPlan.length === 1 ? onPlan[0] : undefined)
+
+  if (!live?.id) {
+    console.warn('[billing] no single live provider subscription to link yet', {
+      planId,
+      liveCandidates: onPlan.length,
+    })
+    return
+  }
 
   await Subscription.updateOne(
     { _id: subscription._id, flwSubscriptionId: { $exists: false } },
-    { $set: { flwSubscriptionId: String(live.id), flwCustomerEmail: customerEmail } },
+    {
+      $set: {
+        flwSubscriptionId: String(live.id),
+        // Whatever address the provider actually bills, so a later lookup can
+        // match on it directly instead of guessing again.
+        ...(live.customer?.customer_email || customerEmail
+          ? { flwCustomerEmail: live.customer?.customer_email ?? customerEmail }
+          : {}),
+      },
+    },
   )
 }
 
@@ -161,6 +210,14 @@ export async function cancelFor(input: {
   subscription.status = 'cancelling'
   subscription.cancelledAt = new Date()
   await subscription.save()
+
+  // Said plainly, because somebody who cancels and cannot tell whether they
+  // still have access will write in to ask.
+  await announceCancellation({
+    subjectType: input.subjectType,
+    subject: input.subject,
+    accessUntil: subscription.currentPeriodEnd,
+  })
 
   return { ok: true, accessUntil: subscription.currentPeriodEnd }
 }

@@ -19,6 +19,7 @@ import {
   listMessages,
 } from '../controllers/groupMessage.controller.js'
 import { authenticate } from '../middlewares/auth.middleware.js'
+import { refuseLockedGroup } from '../services/billing/lockout.js'
 
 const router = express.Router()
 
@@ -31,6 +32,15 @@ router.get('/', listGroups)
 
 // Before `/:groupId`, or "join" would be read as a group id.
 router.post('/join', joinGroup)
+
+/*
+  A community that stopped paying keeps every group it made, but can only open
+  as many as the free tier allows -- oldest first. Mounted here rather than
+  repeated in eleven handlers, because the one that gets forgotten is the one
+  somebody finds. Leaving a group is exempt inside the guard: a lock is not a
+  trap.
+*/
+router.use('/:groupId', refuseLockedGroup)
 
 router.get('/:groupId', getGroup)
 router.delete('/:groupId/members/me', leaveGroup)
