@@ -1,0 +1,495 @@
+import type { Request, Response } from 'express'
+import { Types } from 'mongoose'
+
+import FeatureSetting, { FEATURE_KEYS, FEATURE_LABELS, type FeatureKey } from '../models/feature.js'
+import Plan, { FLW_INTERVAL, type PlanAudience, type PlanInterval } from '../models/plan.js'
+import PaymentIntent from '../models/paymentIntent.js'
+import Payment from '../models/payment.js'
+import Subscription from '../models/subscription.js'
+import { isSupportedCurrency } from '../models/money.js'
+import { createPaymentPlan, deactivatePaymentPlan } from '../services/billing/flutterwave.js'
+import { reconcilePayments } from '../services/billing/reconcile.js'
+import { audit } from '../services/audit.js'
+import BillingSwitch, {
+  acceptingPayments,
+  BILLING_SWITCH_KEY,
+} from '../models/billingSwitch.js'
+
+/**
+ * The administrator's side of billing: what is sold, and what is gated.
+ *
+ * Two deliberate refusals in here.
+ *
+ * A price is never edited. Flutterwave charges existing subscribers against the
+ * plan they joined, so changing an amount would alter what people already pay
+ * without their agreement -- the first they would know is their statement. A
+ * price change is an archive and a new plan.
+ *
+ * And gating is recorded with the name of whoever did it. Turning a feature on
+ * takes it away from everyone who had it for free, which is a decision someone
+ * made rather than a setting that drifted.
+ */
+
+/**
+ * What a caller is told when something breaks.
+ *
+ * Never the underlying message, even here. An administrator is more trusted
+ * than an anonymous caller, but a hijacked admin session is exactly the place
+ * where a Mongoose cast error naming models and schema paths, or a driver
+ * error fingerprinting the stack, is worth the most. The real error goes to
+ * the log, where it is useful to someone who already has the server.
+ */
+function serverError(res: Response, where: string, error: unknown) {
+  console.error(`[billing:admin] ${where}`, error)
+  return res.status(500).json({ message: 'Something went wrong. Please try again.' })
+}
+
+const param = (value: unknown): string => (Array.isArray(value) ? value[0] : String(value ?? ''))
+
+/* ------------------------------------------------------------------ plans */
+
+export const adminListPlans = async (_req: Request, res: Response) => {
+  try {
+    const plans = await Plan.find({}).sort({ audience: 1, amountMinor: 1 }).lean()
+
+    const planIds = plans.map((plan) => plan._id)
+    const counts = await Subscription.aggregate([
+      { $match: { plan: { $in: planIds }, status: { $in: ['active', 'past_due', 'cancelling'] } } },
+      { $group: { _id: '$plan', subscribers: { $sum: 1 } } },
+    ])
+    const byPlan = new Map(counts.map((row) => [String(row._id), row.subscribers as number]))
+
+    return res.json(
+      plans.map((plan) => ({
+        ...plan,
+        subscribers: byPlan.get(String(plan._id)) ?? 0,
+        // An archived plan still serving people must not look deletable.
+        removable: (byPlan.get(String(plan._id)) ?? 0) === 0,
+      })),
+    )
+  } catch (error) {
+    return serverError(res, 'admin request failed', error)
+  }
+}
+
+/**
+ * Creates a plan here and at Flutterwave.
+ *
+ * Ours first, theirs second, and `flwPlanId` is what marks it sellable. If
+ * their call fails the row survives without that field -- visible to an
+ * administrator, invisible to buyers, and retryable. The opposite order would
+ * leave a chargeable plan at the provider that we have no record of.
+ */
+export const adminCreatePlan = async (req: Request, res: Response) => {
+  try {
+    if (!req.user?.id) return res.status(401).json({ message: 'Unauthorized' })
+
+    const name = String(req.body?.name ?? '').trim()
+    const audience = param(req.body?.audience)
+    const interval = param(req.body?.interval) as PlanInterval
+    const amountMinor = Number(req.body?.amountMinor)
+    const currency = param(req.body?.currency)
+    const features = Array.isArray(req.body?.features) ? req.body.features : []
+
+    if (!name) return res.status(400).json({ message: 'A plan needs a name' })
+    if (!['reader', 'community'].includes(audience)) {
+      return res.status(400).json({ message: 'Unknown audience' })
+    }
+    if (!['monthly', 'quarterly', 'yearly'].includes(interval)) {
+      return res.status(400).json({ message: 'Unknown interval' })
+    }
+    if (!Number.isInteger(amountMinor) || amountMinor < 1) {
+      return res.status(400).json({ message: 'The amount must be a whole number of minor units' })
+    }
+    if (!isSupportedCurrency(currency)) {
+      return res.status(400).json({ message: 'Unsupported currency' })
+    }
+
+    const unknown = features.filter((key: string) => !FEATURE_KEYS.includes(key as FeatureKey))
+    if (unknown.length) {
+      return res.status(400).json({ message: `Unknown feature: ${unknown[0]}` })
+    }
+
+    const plan = await Plan.create({
+      name,
+      description: String(req.body?.description ?? '').trim() || undefined,
+      audience: audience as PlanAudience,
+      interval,
+      amountMinor,
+      currency,
+      features,
+      active: true,
+      createdBy: new Types.ObjectId(req.user.id),
+    })
+
+    const created = await createPaymentPlan({
+      name: `ReadHub ${name}`,
+      money: { amountMinor, currency },
+      interval: FLW_INTERVAL[interval],
+    })
+
+    if (!created.ok) {
+      await audit(req, {
+        category: 'privileged',
+        action: 'plan.created',
+        outcome: 'failure',
+        target: { type: 'plan', id: plan._id, label: plan.name },
+        metadata: { reason: created.message, stage: 'provider' },
+      })
+
+      return res.status(502).json({
+        message: 'The plan was saved but Flutterwave would not accept it yet. Retry setup.',
+        plan,
+        reason: created.message,
+      })
+    }
+
+    plan.flwPlanId = String(created.data.id)
+    await plan.save()
+
+    await audit(req, {
+      category: 'privileged',
+      action: 'plan.created',
+      target: { type: 'plan', id: plan._id, label: plan.name },
+      // The price is the part somebody will want to check years later, and it
+      // can never be edited afterwards -- so it is recorded at birth.
+      metadata: {
+        amountMinor: plan.amountMinor,
+        currency: plan.currency,
+        interval: plan.interval,
+        audience: plan.audience,
+        features: plan.features,
+      },
+    })
+
+    return res.status(201).json(plan)
+  } catch (error) {
+    return serverError(res, 'admin request failed', error)
+  }
+}
+
+/** Finishes a plan whose Flutterwave half did not get made. */
+export const adminRetryPlanSetup = async (req: Request, res: Response) => {
+  try {
+    const plan = await Plan.findById(param(req.params.planId))
+    if (!plan) return res.status(404).json({ message: 'No such plan' })
+    if (plan.flwPlanId) return res.json(plan)
+
+    const created = await createPaymentPlan({
+      name: `ReadHub ${plan.name}`,
+      money: { amountMinor: plan.amountMinor, currency: plan.currency },
+      interval: FLW_INTERVAL[plan.interval],
+    })
+    if (!created.ok) {
+      return res.status(502).json({ message: created.message })
+    }
+
+    plan.flwPlanId = String(created.data.id)
+    await plan.save()
+
+    await audit(req, {
+      category: 'privileged',
+      action: 'plan.setup.retried',
+      target: { type: 'plan', id: plan._id, label: plan.name },
+      metadata: { flwPlanId: plan.flwPlanId },
+    })
+
+    return res.json(plan)
+  } catch (error) {
+    return serverError(res, 'admin request failed', error)
+  }
+}
+
+/**
+ * Changes what a plan says, never what it costs.
+ *
+ * Name, description and the feature list are safe to edit in place. Amount,
+ * currency and interval are not, and are refused with the reason rather than
+ * silently ignored.
+ */
+export const adminUpdatePlan = async (req: Request, res: Response) => {
+  try {
+    const plan = await Plan.findById(param(req.params.planId))
+    if (!plan) return res.status(404).json({ message: 'No such plan' })
+
+    for (const locked of ['amountMinor', 'currency', 'interval'] as const) {
+      if (req.body?.[locked] !== undefined && String(req.body[locked]) !== String(plan[locked])) {
+        return res.status(409).json({
+          message:
+            'A price cannot be changed on a plan people are already paying. Archive it and create a new one.',
+        })
+      }
+    }
+
+    if (req.body?.name !== undefined) plan.name = String(req.body.name).trim()
+    if (req.body?.description !== undefined) {
+      plan.description = String(req.body.description).trim() || undefined
+    }
+    if (Array.isArray(req.body?.features)) {
+      const unknown = req.body.features.filter(
+        (key: string) => !FEATURE_KEYS.includes(key as FeatureKey),
+      )
+      if (unknown.length) return res.status(400).json({ message: `Unknown feature: ${unknown[0]}` })
+      plan.features = req.body.features
+    }
+
+    await plan.save()
+
+    await audit(req, {
+      category: 'privileged',
+      action: 'plan.updated',
+      target: { type: 'plan', id: plan._id, label: plan.name },
+      metadata: { name: plan.name, features: plan.features },
+    })
+
+    return res.json(plan)
+  } catch (error) {
+    return serverError(res, 'admin request failed', error)
+  }
+}
+
+/**
+ * Takes a plan off sale.
+ *
+ * Archive, never delete. People are subscribed to it, and a subscription
+ * pointing at a row that no longer exists is a subscription nobody can explain.
+ */
+export const adminArchivePlan = async (req: Request, res: Response) => {
+  try {
+    const plan = await Plan.findById(param(req.params.planId))
+    if (!plan) return res.status(404).json({ message: 'No such plan' })
+
+    plan.active = false
+    plan.archivedAt = new Date()
+    await plan.save()
+
+    // Stops Flutterwave starting new subscriptions on it. Existing ones keep
+    // renewing, which is the point of archiving rather than cancelling.
+    if (plan.flwPlanId) void deactivatePaymentPlan(plan.flwPlanId)
+
+    await audit(req, {
+      category: 'privileged',
+      action: 'plan.archived',
+      target: { type: 'plan', id: plan._id, label: plan.name },
+      // Who was on it at the time. Existing subscribers keep renewing, so the
+      // number matters when somebody later asks why money is still arriving
+      // against a plan nobody can buy.
+      metadata: { amountMinor: plan.amountMinor, currency: plan.currency },
+    })
+
+    return res.json(plan)
+  } catch (error) {
+    return serverError(res, 'admin request failed', error)
+  }
+}
+
+/* ---------------------------------------------------------------- gating */
+
+/** Every feature, whether it is gated, and which plans include it. */
+export const adminListFeatures = async (_req: Request, res: Response) => {
+  try {
+    const [settings, plans] = await Promise.all([
+      FeatureSetting.find({}).lean(),
+      Plan.find({ active: true }).select('name features audience').lean(),
+    ])
+    const gated = new Map(settings.map((row) => [row.key, row.gated]))
+
+    return res.json(
+      FEATURE_KEYS.map((key) => ({
+        key,
+        ...FEATURE_LABELS[key],
+        gated: gated.get(key) ?? false,
+        // So an administrator can see what gating this would actually cost
+        // people, before they do it.
+        includedIn: plans
+          .filter((plan) => (plan.features ?? []).includes(key))
+          .map((plan) => ({ id: plan._id, name: plan.name, audience: plan.audience })),
+      })),
+    )
+  } catch (error) {
+    return serverError(res, 'admin request failed', error)
+  }
+}
+
+/**
+ * Gates a feature, or frees it.
+ *
+ * Gating something no plan sells would take it from everybody and give nobody
+ * a way to buy it back, so that is refused. Ungating is always allowed -- the
+ * way out of a mistake must never be blocked.
+ */
+export const adminSetFeatureGate = async (req: Request, res: Response) => {
+  try {
+    if (!req.user?.id) return res.status(401).json({ message: 'Unauthorized' })
+
+    const key = param(req.params.featureKey) as FeatureKey
+    if (!FEATURE_KEYS.includes(key)) return res.status(404).json({ message: 'Unknown feature' })
+
+    const gated = Boolean(req.body?.gated)
+
+    if (gated) {
+      const sellable = await Plan.countDocuments({
+        active: true,
+        features: key,
+        flwPlanId: { $exists: true },
+      })
+      if (sellable === 0) {
+        return res.status(409).json({
+          message:
+            'No plan on sale includes this feature. Gating it now would take it away with no way to buy it back.',
+        })
+      }
+    }
+
+    const setting = await FeatureSetting.findOneAndUpdate(
+      { key },
+      { $set: { gated, updatedBy: new Types.ObjectId(req.user.id) } },
+      { new: true, upsert: true, setDefaultsOnInsert: true },
+    )
+
+    /*
+      The one action on this screen that takes something away from people.
+
+      Gating a feature removes it from everyone not on a plan that includes
+      it, so the entry records which plans could still sell it at the time --
+      the question anybody reviewing this decision will ask first.
+    */
+    const sellers = await Plan.find({ active: true, features: key, flwPlanId: { $exists: true } })
+      .select('name')
+      .lean()
+
+    await audit(req, {
+      category: 'privileged',
+      action: gated ? 'feature.gated' : 'feature.freed',
+      target: { type: 'feature', id: key, label: FEATURE_LABELS[key]?.label ?? key },
+      metadata: { soldOn: sellers.map((plan) => plan.name) },
+    })
+
+    console.log('[billing] feature gate changed', { key, gated, by: req.user.id })
+    return res.json(setting)
+  } catch (error) {
+    return serverError(res, 'admin request failed', error)
+  }
+}
+
+/* ------------------------------------------------------------- oversight */
+
+/** Money as it stands, and anything that needs a human. */
+export const adminBillingOverview = async (_req: Request, res: Response) => {
+  try {
+    const [active, pastDue, cancelling, pendingIntents, stuck, ungranted, uncancellable] =
+      await Promise.all([
+      Subscription.countDocuments({ status: 'active' }),
+      Subscription.countDocuments({ status: 'past_due' }),
+      Subscription.countDocuments({ status: 'cancelling' }),
+      PaymentIntent.countDocuments({ status: 'pending' }),
+      // Pending far longer than any real checkout: the queue worth looking at.
+      PaymentIntent.find({
+        status: 'pending',
+        createdAt: { $lt: new Date(Date.now() - 3_600_000) },
+      })
+        .select('txRef payerType expectedAmountMinor currency createdAt')
+        .sort({ createdAt: 1 })
+        .limit(20)
+        .lean(),
+      /*
+        Money taken and nothing given for it.
+
+        The sweep retries these every few minutes, so a number above zero that
+        does not fall is the one thing on this screen that means a customer is
+        out of pocket right now.
+      */
+      Payment.countDocuments({ extendedTo: { $exists: false } }),
+      /*
+        Subscriptions being charged that we cannot stop.
+
+        Flutterwave does not return a subscription id on the charge, so it is
+        looked up afterwards; anything still missing one cannot be cancelled by
+        the subscriber or by an admin, and has to be stopped by hand in the
+        Flutterwave dashboard.
+      */
+      Subscription.countDocuments({
+        status: { $in: ['active', 'past_due'] },
+        flwSubscriptionId: { $exists: false },
+      }),
+    ])
+
+    return res.json({
+      subscriptions: { active, pastDue, cancelling },
+      pendingIntents,
+      needsAttention: stuck,
+      ungrantedPayments: ungranted,
+      uncancellableSubscriptions: uncancellable,
+    })
+  } catch (error) {
+    return serverError(res, 'admin request failed', error)
+  }
+}
+
+/** Runs the sweep now, for when somebody is waiting on an answer. */
+export const adminReconcileNow = async (req: Request, res: Response) => {
+  try {
+    const report = await reconcilePayments()
+
+    await audit(req, {
+      category: 'money',
+      action: 'reconciliation.run',
+      metadata: report as unknown as Record<string, unknown>,
+    })
+
+    return res.json(report)
+  } catch (error) {
+    return serverError(res, 'admin request failed', error)
+  }
+}
+
+/* --------------------------------------------------------- the kill switch */
+
+export const adminGetBillingSwitch = async (_req: Request, res: Response) => {
+  try {
+    return res.json(await acceptingPayments())
+  } catch (error) {
+    return serverError(res, 'admin request failed', error)
+  }
+}
+
+/**
+ * Stops or resumes new payments.
+ *
+ * Deliberately blunt and deliberately loud: it is the fastest safe action
+ * available when something looks wrong, and every flip is recorded with who
+ * did it and why they said they did.
+ */
+export const adminSetBillingSwitch = async (req: Request, res: Response) => {
+  try {
+    if (!req.user?.id) return res.status(401).json({ message: 'Unauthorized' })
+
+    const on = Boolean(req.body?.acceptingPayments)
+    const message = String(req.body?.message ?? '').trim().slice(0, 300) || undefined
+
+    const row = await BillingSwitch.findOneAndUpdate(
+      { key: BILLING_SWITCH_KEY },
+      {
+        $set: {
+          acceptingPayments: on,
+          message,
+          changedBy: new Types.ObjectId(req.user.id),
+          changedAt: new Date(),
+        },
+      },
+      { new: true, upsert: true, setDefaultsOnInsert: true },
+    )
+
+    await audit(req, {
+      category: 'money',
+      action: on ? 'payments.resumed' : 'payments.paused',
+      target: { type: 'billing', id: BILLING_SWITCH_KEY, label: 'Payments' },
+      metadata: { reason: message },
+    })
+
+    console.warn('[billing] payments switched', { on, by: req.user.id })
+    return res.json({ on: row.acceptingPayments, message: row.message })
+  } catch (error) {
+    return serverError(res, 'admin request failed', error)
+  }
+}

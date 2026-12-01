@@ -1,0 +1,220 @@
+import crypto from 'crypto'
+import { Types } from 'mongoose'
+
+import Plan from '../../models/plan.js'
+import PaymentIntent, { type PayerType } from '../../models/paymentIntent.js'
+import { createCheckout, verifyByReference } from './flutterwave.js'
+import { applyVerifiedTransaction } from './settle.js'
+
+/**
+ * Starting a payment, without ever starting two.
+ *
+ * The rule this file exists for: a person who clicks Pay twice must not be
+ * able to pay twice. Hosted checkout makes that easy to get wrong, because
+ * each call to the provider opens a session that can be completed
+ * independently -- two sessions means two chargeable pages, and a reader with
+ * two tabs open can complete both.
+ *
+ * So an unfinished attempt is reused rather than replaced. The same reference,
+ * the same session, the same amount, until it is either settled or old enough
+ * that reusing it would be stranger than starting again.
+ */
+
+/**
+ * How long one checkout session is offered before a fresh one is started.
+ *
+ * Long, deliberately. A short window does not close the old Flutterwave page
+ * -- it stays payable -- so expiring our side early simply means two live
+ * chargeable sessions instead of one.
+ */
+const INTENT_TTL_MINUTES = 6 * 60
+
+export type StartResult =
+  | { ok: true; link: string; txRef: string; reused: boolean }
+  | { ok: false; status: number; message: string }
+
+/** Unguessable, and carries no meaning -- a reference is not a secret store. */
+function newTxRef(): string {
+  return `rh_${crypto.randomBytes(16).toString('hex')}`
+}
+
+/**
+ * Opens a checkout, or hands back the one already open.
+ *
+ * `subject` is who gets the benefit: the reader themselves, or the community
+ * being paid for. `initiatedBy` is always a person, because a community cannot
+ * click a button.
+ */
+export async function startCheckout(input: {
+  planId: string
+  payerType: PayerType
+  subject: string
+  initiatedBy: string
+  customerEmail: string
+  customerName?: string
+}): Promise<StartResult> {
+  if (!Types.ObjectId.isValid(input.planId)) {
+    return { ok: false, status: 400, message: 'That plan could not be found' }
+  }
+
+  const plan = await Plan.findById(input.planId)
+  if (!plan || !plan.active) {
+    return { ok: false, status: 404, message: 'That plan is not available' }
+  }
+  if (plan.audience !== input.payerType) {
+    // A community plan bought for a reader would grant against the wrong
+    // subject and be impossible to reason about afterwards.
+    return { ok: false, status: 400, message: 'That plan is not sold to this kind of subscriber' }
+  }
+  if (!plan.flwPlanId) {
+    return {
+      ok: false,
+      status: 409,
+      message: 'That plan is not finished being set up yet',
+    }
+  }
+
+  /*
+    An attempt already in flight.
+
+    Reused rather than replaced, and the provider is not called again: the link
+    it returned is still live, and asking for a second one is precisely how a
+    double-click becomes a double charge.
+  */
+  const existing = await PaymentIntent.findOne({
+    payerType: input.payerType,
+    subject: input.subject,
+    plan: plan._id,
+    status: 'pending',
+    expiresAt: { $gt: new Date() },
+  }).sort({ createdAt: -1 })
+
+  if (existing?.checkoutLink) {
+    /*
+      The same page, not a new one.
+
+      Flutterwave issues a fresh chargeable session on every call to
+      /v3/payments, including for a reference it has seen before -- their
+      documentation asks for a unique reference per transaction and offers no
+      deduplication. Calling again to "reuse" an intent is therefore how a
+      double click becomes two payable pages and two debits, which is exactly
+      what this guard was written to prevent.
+    */
+    return { ok: true, link: existing.checkoutLink, txRef: existing.txRef, reused: true }
+  }
+
+  if (existing) {
+    /*
+      An intent with no link: the provider call never came back. Its reference
+      may or may not have a session behind it, so it is left alone for the
+      sweep to settle rather than being reused or replaced.
+    */
+    return {
+      ok: false,
+      status: 409,
+      message:
+        'A payment for this plan is already being set up. Give it a moment before trying again.',
+    }
+  }
+
+  const txRef = newTxRef()
+  const expiresAt = new Date(Date.now() + INTENT_TTL_MINUTES * 60_000)
+
+  /*
+    Written before the provider is called, never after.
+
+    If the call times out we will not know whether a session exists -- but the
+    reference will be on disk, so the sweep can ask Flutterwave about it. An
+    intent created only on success would leave a charged customer with no
+    record on our side at all.
+  */
+  const intent = await PaymentIntent.create({
+    txRef,
+    payerType: input.payerType,
+    subject: new Types.ObjectId(input.subject),
+    initiatedBy: new Types.ObjectId(input.initiatedBy),
+    plan: plan._id,
+    expectedAmountMinor: plan.amountMinor,
+    currency: plan.currency,
+    status: 'pending',
+    expiresAt,
+  })
+
+  const created = await createCheckout({
+    txRef,
+    money: { amountMinor: plan.amountMinor, currency: plan.currency },
+    customerEmail: input.customerEmail,
+    customerName: input.customerName,
+    redirectUrl: `${(process.env.FRONTEND_URL ?? '').replace(/\/$/, '')}/billing/return`,
+    paymentPlanId: plan.flwPlanId,
+    meta: {
+      txRef,
+      payerType: input.payerType,
+      subject: String(input.subject),
+      planId: String(plan._id),
+    },
+  })
+
+  if (!created.ok) {
+    /*
+      A failure we can read means nothing was started, so the intent is closed.
+      An unknown one is left pending on purpose: the sweep will ask what became
+      of it rather than us assuming nothing did.
+    */
+    if (created.kind === 'failed') {
+      await PaymentIntent.updateOne(
+        { _id: intent._id, status: 'pending' },
+        { $set: { status: 'abandoned', failureReason: created.message } },
+      )
+      return { ok: false, status: 502, message: 'The payment could not be started' }
+    }
+    return {
+      ok: false,
+      status: 504,
+      message: 'We could not reach the payment provider. Do not pay again -- check back shortly.',
+    }
+  }
+
+  // Stored so a second click is sent back here rather than to a new session.
+  await PaymentIntent.updateOne({ _id: intent._id }, { $set: { checkoutLink: created.data.link } })
+
+  return { ok: true, link: created.data.link, txRef, reused: false }
+}
+
+/**
+ * What became of a reference, asked of the provider.
+ *
+ * Used by the browser coming back from checkout and by the sweep. The redirect
+ * carries a status in its query string which is simply ignored -- anyone can
+ * type one, and believing it would hand out subscriptions to anybody who
+ * guessed a reference.
+ */
+export async function resolveByReference(txRef: string): Promise<
+  | { ok: true; status: 'granted' | 'already-granted' | 'pending' | 'rejected'; reason?: string }
+  | { ok: false; message: string }
+> {
+  // Note for callers: `reason` is diagnostic and must not be returned to a
+  // browser. It distinguishes "no such reference" from "paid too little",
+  // which tells anyone holding a stray reference about someone else's payment.
+  const found = await verifyByReference(txRef)
+
+  if (!found.ok) {
+    if (found.kind === 'unknown') {
+      return { ok: true, status: 'pending', reason: 'Still checking with the provider' }
+    }
+    return { ok: true, status: 'pending', reason: 'No completed payment under that reference yet' }
+  }
+
+  const settled = await applyVerifiedTransaction(found.data, 'verify')
+  switch (settled.outcome) {
+    case 'granted':
+      return { ok: true, status: 'granted' }
+    case 'already-processed':
+      return { ok: true, status: 'already-granted' }
+    case 'pending':
+    case 'unknown':
+      return { ok: true, status: 'pending', reason: settled.reason }
+    default:
+      return { ok: true, status: 'rejected', reason: settled.reason }
+  }
+}

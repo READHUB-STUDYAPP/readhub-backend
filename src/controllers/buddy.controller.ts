@@ -128,7 +128,7 @@ export const getMyProfile = async (req: Request, res: Response) => {
 
     const profile = await BuddyProfile.findOne({ user: req.user.id }).lean()
     const user = await User.findById(req.user.id).select('role').lean()
-    const limits = limitsFor(user)
+    const limits = await limitsFor(user, req.user.id)
 
     if (!profile) {
       // Not an error: this is how "I have not joined Reading Buddy" is spelled.
@@ -423,7 +423,7 @@ export const sendRequest = async (req: Request, res: Response) => {
       return res.status(409).json({ message: 'This reader is not taking new buddies right now' })
     }
 
-    const limits = limitsFor(user)
+    const limits = await limitsFor(user, req.user.id)
 
     const [activeBuddies, pending, already] = await Promise.all([
       Buddy.countDocuments({ users: req.user.id, status: 'active' }),
@@ -548,7 +548,7 @@ export const respondToRequest = async (req: Request, res: Response) => {
     }
 
     const user = await User.findById(req.user.id).select('username role').lean()
-    const limits = limitsFor(user)
+    const limits = await limitsFor(user, req.user.id)
     const activeBuddies = await Buddy.countDocuments({ users: req.user.id, status: 'active' })
 
     if (activeBuddies >= limits.activeBuddies) {
@@ -658,7 +658,7 @@ export const listMyBuddies = async (req: Request, res: Response) => {
 
     const user = await User.findById(req.user.id).select('role').lean()
 
-    return res.json({ buddies: shaped, limits: limitsFor(user) })
+    return res.json({ buddies: shaped, limits: await limitsFor(user, req.user.id) })
   } catch (error) {
     return res.status(500).json({ message: errMessage(error) })
   }
