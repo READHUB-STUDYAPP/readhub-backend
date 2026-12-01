@@ -257,6 +257,8 @@ export const AUDIT_ACTIONS: { action: string; category: AuditCategory; label: st
   { action: 'subscription.cancelled', category: 'money', label: 'Subscription cancelled' },
   { action: 'subscription.lapsed', category: 'money', label: 'Subscription lapsed' },
   { action: 'reconciliation.run', category: 'money', label: 'Reconciliation run' },
+  { action: 'payments.paused', category: 'money', label: 'Payments paused' },
+  { action: 'payments.resumed', category: 'money', label: 'Payments resumed' },
 
   // Security
   { action: 'auth.login', category: 'security', label: 'Signed in' },

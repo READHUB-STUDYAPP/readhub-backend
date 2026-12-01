@@ -10,6 +10,10 @@ import { isSupportedCurrency } from '../models/money.js'
 import { createPaymentPlan, deactivatePaymentPlan } from '../services/billing/flutterwave.js'
 import { reconcilePayments } from '../services/billing/reconcile.js'
 import { audit } from '../services/audit.js'
+import BillingSwitch, {
+  acceptingPayments,
+  BILLING_SWITCH_KEY,
+} from '../models/billingSwitch.js'
 
 /**
  * The administrator's side of billing: what is sold, and what is gated.
@@ -434,6 +438,57 @@ export const adminReconcileNow = async (req: Request, res: Response) => {
     })
 
     return res.json(report)
+  } catch (error) {
+    return serverError(res, 'admin request failed', error)
+  }
+}
+
+/* --------------------------------------------------------- the kill switch */
+
+export const adminGetBillingSwitch = async (_req: Request, res: Response) => {
+  try {
+    return res.json(await acceptingPayments())
+  } catch (error) {
+    return serverError(res, 'admin request failed', error)
+  }
+}
+
+/**
+ * Stops or resumes new payments.
+ *
+ * Deliberately blunt and deliberately loud: it is the fastest safe action
+ * available when something looks wrong, and every flip is recorded with who
+ * did it and why they said they did.
+ */
+export const adminSetBillingSwitch = async (req: Request, res: Response) => {
+  try {
+    if (!req.user?.id) return res.status(401).json({ message: 'Unauthorized' })
+
+    const on = Boolean(req.body?.acceptingPayments)
+    const message = String(req.body?.message ?? '').trim().slice(0, 300) || undefined
+
+    const row = await BillingSwitch.findOneAndUpdate(
+      { key: BILLING_SWITCH_KEY },
+      {
+        $set: {
+          acceptingPayments: on,
+          message,
+          changedBy: new Types.ObjectId(req.user.id),
+          changedAt: new Date(),
+        },
+      },
+      { new: true, upsert: true, setDefaultsOnInsert: true },
+    )
+
+    await audit(req, {
+      category: 'money',
+      action: on ? 'payments.resumed' : 'payments.paused',
+      target: { type: 'billing', id: BILLING_SWITCH_KEY, label: 'Payments' },
+      metadata: { reason: message },
+    })
+
+    console.warn('[billing] payments switched', { on, by: req.user.id })
+    return res.json({ on: row.acceptingPayments, message: row.message })
   } catch (error) {
     return serverError(res, 'admin request failed', error)
   }

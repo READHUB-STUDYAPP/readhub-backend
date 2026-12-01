@@ -5,6 +5,11 @@ import { Types } from 'mongoose'
 import Book from '../models/Books.js'
 import GroupProgress from '../models/groupProgress.js'
 import Community from '../models/community.js'
+import {
+  allowed,
+  FREE_GROUPS_PER_COMMUNITY,
+  refusePayment,
+} from '../services/billing/gates.js'
 import CommunityMember, { can } from '../models/communityMember.js'
 import ReadingGroup, { MAX_BOOKS, MAX_MEMBERS } from '../models/readingGroup.js'
 
@@ -107,6 +112,27 @@ export const createGroup = async (req: Request, res: Response) => {
         return res
           .status(403)
           .json({ message: 'You do not have permission to create a group here' })
+      }
+
+      /*
+        The free ceiling on groups, if an administrator has turned it on.
+
+        Checked against the denormalised count rather than a fresh query --
+        it is maintained on every create and delete, and a group list is the
+        one thing this community screen already pays to keep accurate.
+
+        `allowed` answers true while the feature is ungated, which is how it
+        ships, so this changes nothing until somebody decides to charge.
+      */
+      if (!(await allowed({ subjectType: 'community', subject: communityId }, 'communities.unlimitedGroups'))) {
+        const current = await Community.findById(communityId).select('groupCount').lean()
+        if ((current?.groupCount ?? 0) >= FREE_GROUPS_PER_COMMUNITY) {
+          return refusePayment(
+            res,
+            'communities.unlimitedGroups',
+            `A free community can run ${FREE_GROUPS_PER_COMMUNITY} reading groups at once. Upgrade for as many as you like, or finish one first.`,
+          )
+        }
       }
 
       community = communityId

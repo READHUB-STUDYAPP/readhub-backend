@@ -4,6 +4,8 @@ import { isValidObjectId, Types } from 'mongoose'
 
 import Announcement from '../models/announcement.js'
 import Community, { INVITE_CODE_LENGTH } from '../models/community.js'
+// Aliased: this file already has a local `allowed` from requirePermission.
+import { allowed as mayUse, refusePayment } from '../services/billing/gates.js'
 import CommunityActivity, {
   ACTIVITY_TTL_DAYS,
   type ActivityType,
@@ -250,6 +252,33 @@ export const updateCommunity = async (req: Request, res: Response) => {
     const update: Record<string, unknown> = {}
     for (const field of fields) {
       if (req.body[field] !== undefined) update[field] = req.body[field]
+    }
+
+    /*
+      The custom cover, if an administrator has gated it.
+
+      Only when one is actually being set to something new. Clearing it, or
+      saving the same one again as part of an unrelated edit, buys nothing --
+      and refusing those would mean a community that already has a cover could
+      not change its own name.
+    */
+    const wantsCover = typeof update.coverUrl === 'string' && update.coverUrl.trim().length > 0
+    if (wantsCover) {
+      const current = await Community.findById(communityId).select('coverUrl').lean()
+
+      if (
+        (current?.coverUrl ?? '') !== update.coverUrl &&
+        !(await mayUse(
+          { subjectType: 'community', subject: communityId },
+          'communities.customCover',
+        ))
+      ) {
+        return refusePayment(
+          res,
+          'communities.customCover',
+          'A custom cover is part of a paid plan. Nothing was saved -- try again without the cover, or upgrade the community.',
+        )
+      }
     }
 
     const community = await Community.findByIdAndUpdate(communityId, { $set: update }, { new: true })

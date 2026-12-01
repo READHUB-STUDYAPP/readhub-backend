@@ -5,10 +5,15 @@ import User from '../models/User.js'
 import Plan, { type PlanAudience } from '../models/plan.js'
 import CommunityMember from '../models/communityMember.js'
 import { resolveByReference, startCheckout } from '../services/billing/checkout.js'
-import { entitlementsFor, subscriptionSummary } from '../services/billing/entitlements.js'
+import {
+  clientLimitsFor,
+  entitlementsFor,
+  subscriptionSummary,
+} from '../services/billing/entitlements.js'
 import { isSignedByFlutterwave } from '../services/billing/flutterwave.js'
 import { cancelFor, onProviderCancellation } from '../services/billing/lifecycle.js'
 import { audit } from '../services/audit.js'
+import { acceptingPayments } from '../models/billingSwitch.js'
 import PaymentEvent from '../models/paymentEvent.js'
 import {
   markEventProcessed,
@@ -67,6 +72,24 @@ export const listPlans = async (req: Request, res: Response) => {
 export const beginCheckout = async (req: Request, res: Response) => {
   try {
     if (!req.user?.id) return res.status(401).json({ message: 'Unauthorized' })
+
+    /*
+      The switch, checked before anything else costs anything.
+
+      Only new checkouts stop. Renewals already enrolled at the provider carry
+      on, the sweep keeps settling what was taken moments earlier, and
+      cancelling stays available throughout -- the one thing worse than being
+      unable to pay is being unable to stop paying.
+    */
+    const switchState = await acceptingPayments()
+    if (!switchState.on) {
+      return res.status(503).json({
+        message:
+          switchState.message ||
+          'Payments are paused at the moment. Nothing has been charged -- please try again shortly.',
+        paused: true,
+      })
+    }
 
     const planId = param(req.body?.planId)
     const payerType = param(req.body?.payerType) || 'user'
@@ -333,12 +356,20 @@ export const myBilling = async (req: Request, res: Response) => {
     if (!req.user?.id) return res.status(401).json({ message: 'Unauthorized' })
 
     const context = { subjectType: 'user' as const, subject: req.user.id }
-    const [summary, entitlements] = await Promise.all([
+    const [summary, entitlements, clientLimits] = await Promise.all([
       subscriptionSummary(context),
       entitlementsFor(context),
+      clientLimitsFor(context),
     ])
 
-    return res.json({ subscription: summary, entitlements })
+    /*
+      `clientLimits` is the part the server cannot enforce.
+
+      Sent separately from `entitlements` so a client cannot mistake one for
+      the other: everything in `entitlements` is already enforced here, and
+      everything in `clientLimits` is a number the client is trusted to honour.
+    */
+    return res.json({ subscription: summary, entitlements, clientLimits })
   } catch (error) {
     return serverError(res, 'request failed', error)
   }

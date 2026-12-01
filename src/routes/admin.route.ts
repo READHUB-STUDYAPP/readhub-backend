@@ -8,6 +8,8 @@ import {
   adminReconcileNow,
   adminRetryPlanSetup,
   adminSetFeatureGate,
+  adminGetBillingSwitch,
+  adminSetBillingSwitch,
   adminUpdatePlan,
 } from '../controllers/billingAdmin.controller.js'
 import {
@@ -169,6 +171,10 @@ router.get('/books', getBooks)
 */
 
 router.get('/billing/overview', adminBillingOverview)
+
+// The kill switch. New checkouts only -- renewals and cancelling continue.
+router.get('/billing/switch', adminGetBillingSwitch)
+router.patch('/billing/switch', adminSetBillingSwitch)
 router.post('/billing/reconcile', adminReconcileNow)
 
 router.get('/billing/plans', adminListPlans)

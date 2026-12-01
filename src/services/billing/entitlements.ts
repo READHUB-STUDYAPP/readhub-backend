@@ -3,6 +3,7 @@ import type { Types } from 'mongoose'
 import FeatureSetting, { FEATURE_KEYS, type FeatureKey } from '../../models/feature.js'
 import Plan from '../../models/plan.js'
 import Subscription, { type SubscriptionStatus } from '../../models/subscription.js'
+import { FREE_OFFLINE_BOOKS } from './gates.js'
 
 /**
  * Whether somebody may use a feature.
@@ -94,6 +95,22 @@ export async function entitlementsFor(
     answer[key] = !gated.has(key) || held.has(key)
   }
   return answer
+}
+
+/**
+ * The numbers a client needs to enforce what the server cannot.
+ *
+ * Offline downloads live on somebody's phone. No endpoint here can count the
+ * files on a device or stop one being kept, so this limit is declared and the
+ * client honours it -- worth saying plainly rather than dressing up as
+ * enforcement. Everything else in this file is decided on the server.
+ */
+export async function clientLimitsFor(
+  context: EntitlementContext,
+): Promise<{ offlineBooks: number | null }> {
+  const unlimited = await may(context, 'reader.offlineDownloads')
+  // null means no ceiling, which is also what an ungated feature returns.
+  return { offlineBooks: unlimited ? null : FREE_OFFLINE_BOOKS }
 }
 
 /** One feature, for a guard at the top of a controller. */
