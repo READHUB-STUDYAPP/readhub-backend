@@ -21,6 +21,7 @@ import mongoose, { Schema, Document, Model } from 'mongoose'
 
 export const FEATURE_KEYS = [
   'buddies.extraActivePairs',
+  'communities.create',
   'buddies.advancedFilters',
   'communities.unlimitedGroups',
   'communities.customCover',
@@ -48,6 +49,7 @@ export type FeatureKey = (typeof FEATURE_KEYS)[number]
  */
 export const FEATURE_KIND: Record<FeatureKey, 'amount' | 'switch'> = {
   'buddies.extraActivePairs': 'amount',
+  'communities.create': 'amount',
   'buddies.advancedFilters': 'switch',
   'communities.unlimitedGroups': 'amount',
   'communities.customCover': 'switch',
@@ -58,6 +60,7 @@ export const FEATURE_KIND: Record<FeatureKey, 'amount' | 'switch'> = {
 /** The unit shown beside an amount in the admin screen. */
 export const FEATURE_UNIT: Partial<Record<FeatureKey, string>> = {
   'buddies.extraActivePairs': 'buddies at once',
+  'communities.create': 'communities run at once',
   'communities.unlimitedGroups': 'groups per community',
   'reader.offlineDownloads': 'books on the device',
 }
@@ -78,6 +81,10 @@ export const FEATURE_LABELS: Record<FeatureKey, { label: string; description: st
     // so the label carries the truth and the key stays put.
     label: 'Reading groups per community',
     description: 'How many groups one community may run at the same time.',
+  },
+  'communities.create': {
+    label: 'Communities a reader may run',
+    description: 'How many communities one person may own at the same time. Joining somebody else’s is always free.',
   },
   'communities.customCover': {
     label: 'Custom community cover',

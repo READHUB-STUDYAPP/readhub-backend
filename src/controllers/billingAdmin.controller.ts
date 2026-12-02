@@ -438,21 +438,69 @@ export const adminSetFeatureGate = async (req: Request, res: Response) => {
 
     const gated = Boolean(req.body?.gated)
 
+    /*
+      The sellers, and the free tier they sit above.
+
+      Read once, before the gate is written, because both halves of the guard
+      below need them and because an audit entry is written from the same
+      answer afterwards.
+    */
+    const sellers = await Plan.find({
+      active: true,
+      // `$ne: 'free'` rather than `'paid'`, so a plan the backfill has not
+      // reached yet still counts. Refusing to gate because a field is
+      // missing would be a data migration deciding product policy.
+      kind: { $ne: 'free' },
+      'entitlements.feature': key,
+      flwPlanId: { $exists: true },
+    })
+      .select('name audience')
+      .lean()
+
     if (gated) {
-      const sellable = await Plan.countDocuments({
-        active: true,
-        // `$ne: 'free'` rather than `'paid'`, so a plan the backfill has not
-        // reached yet still counts. Refusing to gate because a field is
-        // missing would be a data migration deciding product policy.
-        kind: { $ne: 'free' },
-        'entitlements.feature': key,
-        flwPlanId: { $exists: true },
-      })
-      if (sellable === 0) {
+      if (sellers.length === 0) {
         return res.status(409).json({
           message:
             'No plan on sale includes this feature. Gating it now would take it away with no way to buy it back.',
         })
+      }
+
+      /*
+        The other end of the same question: what does somebody get for nothing?
+
+        For a feature that carries an amount, a free plan that does not mention
+        the key grants ZERO of it -- absence means off, which is the only
+        reading of a missing row that cannot be mistyped into its opposite.
+        That is right for a switch, where off is exactly what free means, and
+        catastrophic for an amount: gating `communities.create` against a free
+        plan with no row for it does not price communities, it stops every
+        free reader creating a single one. A paywall that reads as a broken
+        button.
+
+        So an amount may only be gated once somebody has said, in the panel,
+        how many come free. Zero is a legitimate answer and is accepted --
+        what is refused is nobody having answered. The difference between a
+        row saying `0` and no row at all is the difference between a decision
+        and an oversight, and only one of them should be able to lock people
+        out.
+      */
+      if (FEATURE_KIND[key] === 'amount') {
+        const audiences = [...new Set(sellers.map((plan) => plan.audience))]
+        const unanswered = await Plan.find({
+          kind: 'free',
+          audience: { $in: audiences },
+          'entitlements.feature': { $ne: key },
+        })
+          .select('name')
+          .lean()
+
+        if (unanswered.length > 0) {
+          return res.status(409).json({
+            message: `Set the free allowance first. ${unanswered
+              .map((plan) => plan.name)
+              .join(' and ')} does not say how much of this a free account gets, so gating it now would give them none at all. Zero is a fine answer -- it just has to be one.`,
+          })
+        }
       }
     }
 
@@ -469,15 +517,6 @@ export const adminSetFeatureGate = async (req: Request, res: Response) => {
       it, so the entry records which plans could still sell it at the time --
       the question anybody reviewing this decision will ask first.
     */
-    const sellers = await Plan.find({
-      active: true,
-      kind: { $ne: 'free' },
-      'entitlements.feature': key,
-      flwPlanId: { $exists: true },
-    })
-      .select('name')
-      .lean()
-
     await audit(req, {
       category: 'privileged',
       action: gated ? 'feature.gated' : 'feature.freed',

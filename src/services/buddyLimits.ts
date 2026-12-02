@@ -52,15 +52,14 @@ function pendingFor(activeBuddies: number | null): number {
 /**
  * Whether a count has reached its ceiling.
  *
- * Exported so no call site writes `count >= limit` itself. With `limit` now
- * nullable that comparison is a live trap: `5 >= null` coerces to `5 >= 0` and
- * quietly refuses everybody on an *unlimited* plan -- a paying customer locked
- * out by the very field that was supposed to free them.
+ * Re-exported, not defined here any more. It moved to `billing/gates` when
+ * community creation needed the same comparison: a helper that guards every
+ * nullable ceiling should not live inside the one feature that happened to
+ * need it first. Re-exported rather than moved outright so the buddy call
+ * sites, which read perfectly well as they are, did not all have to change to
+ * prove the point.
  */
-export function atCapacity(count: number, limit: number | null): boolean {
-  if (limit === null) return false
-  return count >= limit
-}
+export { atCapacity } from './billing/gates.js'
 
 /** How a ceiling reads in a refusal. */
 export function describeLimit(limit: number | null): string {

@@ -48,6 +48,15 @@ const LEGACY_FREE: Record<PlanAudience, PlanEntitlement[]> = {
   reader: [
     { feature: 'buddies.extraActivePairs', limit: 1 },
     { feature: 'reader.offlineDownloads', limit: 3 },
+    /*
+      `communities.create` has no legacy value: creating communities was never
+      limited, so there is no old number to preserve. One is the figure that
+      keeps the feature recognisable for nothing -- somebody can run their own
+      reading community, and join as many of other people's as they like --
+      while leaving a second one worth paying for. Editable in the panel like
+      every other number here, which is the whole point of the file.
+    */
+    { feature: 'communities.create', limit: 1 },
   ],
 
   // FREE_GROUPS_PER_COMMUNITY. Custom covers were never free.
@@ -150,6 +159,40 @@ export async function migratePlanEntitlements(): Promise<void> {
 }
 
 /**
+ * Gives an existing free plan a key it has never heard of.
+ *
+ * `seedFreePlans` only ever creates, never updates -- correctly, because the
+ * numbers on a free plan are an administrator's to set. But a key added to
+ * the catalogue after an installation is running leaves that plan with no row
+ * for it, and for an amount feature no row means ZERO. Gating
+ * `communities.create` against such a plan would not price communities; it
+ * would stop every free reader creating one, which is not a paywall, it is a
+ * broken button.
+ *
+ * So a key absent from a free plan is filled with the default above. Only a
+ * key that is absent: a limit somebody has set is never touched, and that
+ * includes a limit of `0`. Setting it to zero is how an administrator says
+ * "none of this is free", and it survives every reboot -- removing the row
+ * is not that statement, which is why removal is the one thing this undoes.
+ */
+async function backfillFreePlanKeys(): Promise<void> {
+  for (const audience of AUDIENCES) {
+    const plan = await Plan.findOne({ audience, kind: 'free' }).select('entitlements').lean()
+    if (!plan) continue
+
+    const present = new Set((plan.entitlements ?? []).map((entry) => entry.feature))
+    const missing = LEGACY_FREE[audience].filter((entry) => !present.has(entry.feature))
+    if (missing.length === 0) continue
+
+    await Plan.updateOne({ _id: plan._id }, { $push: { entitlements: { $each: missing } } })
+    console.log('[billing] gave the free plan its new keys', {
+      audience,
+      added: missing.map((entry) => `${entry.feature}=${entry.limit}`),
+    })
+  }
+}
+
+/**
  * Creates the free plan for each audience if it is missing.
  *
  * Never updates an existing one. The unique partial index on
@@ -183,6 +226,13 @@ export async function seedFreePlans(): Promise<void> {
         throw error
       }
     }
+
+    /*
+      After the creates, so a plan made a moment ago is not walked again, and
+      inside the same try: a failure here is the same kind of failure as a
+      failed seed and wants the same loud, non-fatal treatment.
+    */
+    await backfillFreePlanKeys()
 
     forgetFreePlans()
   } catch (error) {

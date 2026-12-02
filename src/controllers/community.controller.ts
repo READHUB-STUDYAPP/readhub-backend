@@ -5,7 +5,12 @@ import { isValidObjectId, Types } from 'mongoose'
 import Announcement from '../models/announcement.js'
 import Community, { INVITE_CODE_LENGTH } from '../models/community.js'
 // Aliased: this file already has a local `allowed` from requirePermission.
-import { allowed as mayUse, refusePayment } from '../services/billing/gates.js'
+import {
+  allowed as mayUse,
+  atCapacity,
+  ceilingFor,
+  refusePayment,
+} from '../services/billing/gates.js'
 import CommunityActivity, {
   ACTIVITY_TTL_DAYS,
   type ActivityType,
@@ -105,6 +110,40 @@ export const createCommunity = async (req: Request, res: Response) => {
     const { name, description, logoUrl, category, visibility, joinPolicy } = req.body
     if (!name || String(name).trim().length === 0) {
       return res.status(400).json({ message: 'A community needs a name' })
+    }
+
+    /*
+      How many communities this person already runs.
+
+      Counted as owned memberships rather than `createdBy`, because ownership
+      can be handed over: somebody who founded a community and gave it away is
+      no longer running it, and should not be charged for it for ever. The
+      same reading means an owner cannot escape their own ceiling by handing a
+      community to a second account and taking it back.
+
+      Weighed against the PERSON, not a community -- there is no community yet
+      to weigh anything against, and a plan that lifts this is one a reader
+      buys for themselves.
+
+      Ungated until an administrator says otherwise, like every other feature
+      key: `ceilingFor` answers `null` while the gate is off, `atCapacity`
+      reads `null` as no ceiling, and this block does nothing at all. Joining
+      somebody else's community is never counted and never refused.
+    */
+    const owned = await CommunityMember.countDocuments({ user: req.user.id, role: 'owner' })
+    const ceiling = await ceilingFor(
+      { subjectType: 'user', subject: req.user.id },
+      'communities.create',
+    )
+    if (atCapacity(owned, ceiling)) {
+      return refusePayment(
+        res,
+        'communities.create',
+        ceiling === 1
+          ? 'You already run a community. A plan lets you run more than one at a time -- or you can keep this one and join as many others as you like.'
+          : `You already run ${owned} communities, which is as many as your plan allows at once. A plan with more room lets you start another.`,
+        ceiling,
+      )
     }
 
     const community = await Community.create({
