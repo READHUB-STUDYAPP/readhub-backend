@@ -229,24 +229,46 @@ router.patch('/billing/features/:featureKey', requireCapability('billing.gating'
 /* ----------------------------------------------------- book listings & rate */
 
 /*
-  `books.review`, not `authors.verify` and not `moderation.act`.
+  Every administrator, with no capability in front of it.
 
-  Reviewing a listing is a commerce judgement -- is this the book it says it
-  is, at a price we are willing to put our name to -- and it carries none of
-  the identity documents `authors.verify` exists to fence off. Support holds
-  neither capability: it can see the panel and the log, and decides nothing.
+  This started behind `books.review`, granted to owner and manager. The
+  reasoning was sound and the outcome was not: a listing queue has to be
+  cleared or authors wait, and tying it to a tier meant the queue was only as
+  fast as the two roles that happened to hold it. Deciding whether a book is
+  the book it claims to be, at a price we will put our name to, is a judgement
+  anybody trusted with this panel can make -- and unlike identity, there is
+  nothing here that some roles must not SEE. A listing is a title, a blurb and
+  a price, all of it destined to be public the moment it is approved.
 
-  The rate sits behind its own capability again, because it is the only
-  setting in this file that changes what somebody outside the company is paid.
+  Which does mean `support` is no longer a role that changes nothing. That was
+  a real property, and the audit trail leaned on it -- a support account could
+  not have been the one that altered the thing being investigated. It is worth
+  naming rather than discovering later: every decision is still recorded with
+  the administrator who made it, so the log still answers who, and it no longer
+  answers "not them" for free.
+
+  Delisting stays with review rather than above it, for the same reason the
+  community rules put group deletion at moderator: the rank that can make the
+  mess has to be able to clear it up. An administrator who can approve a book
+  by mistake should not need to find somebody senior to take it down.
+
+  Identity is untouched and stays behind `authors.verify`, deliberately. That
+  capability exists to keep passport photographs away from roles that should
+  not open them, which is a different question from who may decide a listing,
+  and widening one is not a reason to widen the other.
+
+  The rate keeps its own capability: changing what somebody outside the
+  company is paid is a different act from reading it. Worth being exact,
+  because the queue response does carry the rate in force and each row's
+  split -- so an administrator without `commission.manage` can now read the
+  current rate here, where before they could only infer it from the audit log
+  (every approval records the `commissionBps` it froze). Reading it was
+  already reachable; setting it still is not.
 */
-router.get('/books/listings', requireCapability('books.review'), adminListBookListings)
-router.post(
-  '/books/listings/:bookId/decision',
-  requireCapability('books.review'),
-  adminDecideBookListing,
-)
+router.get('/books/listings', adminListBookListings)
+router.post('/books/listings/:bookId/decision', adminDecideBookListing)
 /* Withdraws an approved listing. Copies already in readers' libraries stay. */
-router.post('/books/listings/:bookId/delist', requireCapability('books.review'), adminDelistBook)
+router.post('/books/listings/:bookId/delist', adminDelistBook)
 
 router.get('/commission', requireCapability('commission.manage'), adminGetCommission)
 router.patch('/commission', requireCapability('commission.manage'), adminSetCommission)

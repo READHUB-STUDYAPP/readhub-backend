@@ -17,6 +17,7 @@ import {
 } from '../config/s3.js'
 import KycUpload, { KYC_UPLOAD_GRACE_HOURS } from '../models/kycUpload.js'
 import { audit } from '../services/audit.js'
+import { notifyKycSubmitted } from '../services/notifyReviewers.js'
 import { notify } from '../services/notification.service.js'
 
 /**
@@ -258,6 +259,24 @@ export const submitKyc = async (req: Request, res: Response) => {
       // people than the document is.
       metadata: { idType, submissionId: String(submission._id) },
     })
+
+    /*
+      Tell the reviewers somebody is waiting.
+
+      After the audit and not awaited.
+
+      The ordering is not because the audit gates this -- it does not. That
+      call is a plain `audit()`, which swallows its own failure; only
+      `{ strict: true }` rethrows, and the one place in this repo that uses it
+      is opening a document, not filing one. The submission row is its own
+      record here, carrying who, when and which kind of document.
+
+      The ordering is simply that the cheap durable thing goes first and the
+      network call that must never fail a request goes last. Carries nothing
+      about who submitted or what they sent -- see `notifyKycSubmitted`, which
+      is contentless on purpose.
+    */
+    notifyKycSubmitted()
 
     return res.status(201).json({ status: 'pending' })
   } catch (error) {
