@@ -266,6 +266,17 @@ export const AUDIT_ACTIONS: { action: string; category: AuditCategory; label: st
   { action: 'member.role.changed', category: 'privileged', label: 'Member role changed' },
   { action: 'member.removed', category: 'privileged', label: 'Member removed' },
   { action: 'community.deleted', category: 'privileged', label: 'Community deleted' },
+  /*
+    `privileged`, not `activity`, and the difference is the TTL.
+
+    Deleting a reading group destroys the conversation and the schedule that
+    went with it, and the question it raises -- "the group we were reading in
+    is gone, who did that?" -- is asked long after an activity row would have
+    expired. The matching `group.created` entry is `activity` because a group
+    that still exists is its own record of having been created; only its
+    deletion needs a record that outlives it.
+  */
+  { action: 'group.deleted', category: 'privileged', label: 'Reading group deleted' },
   { action: 'community.rules.updated', category: 'privileged', label: 'Community rules updated' },
   { action: 'author.kyc.submitted', category: 'privileged', label: 'Author identity submitted' },
   { action: 'author.kyc.approved', category: 'privileged', label: 'Author identity approved' },
@@ -306,5 +317,6 @@ export const AUDIT_ACTIONS: { action: string; category: AuditCategory; label: st
   { action: 'book.added', category: 'activity', label: 'Book added' },
   { action: 'book.completed', category: 'activity', label: 'Book completed' },
   { action: 'community.joined', category: 'activity', label: 'Community joined' },
+  { action: 'group.created', category: 'activity', label: 'Reading group created' },
   { action: 'buddy.accepted', category: 'activity', label: 'Buddy accepted' },
 ]

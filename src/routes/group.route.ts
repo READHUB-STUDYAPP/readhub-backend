@@ -2,6 +2,7 @@ import express from 'express'
 import {
   addBook,
   createGroup,
+  deleteGroup,
   getGroup,
   joinGroup,
   leaveGroup,
@@ -43,6 +44,13 @@ router.post('/join', joinGroup)
 router.use('/:groupId', refuseLockedGroup)
 
 router.get('/:groupId', getGroup)
+
+// The creator of a group, or an admin of the community above it. A member can
+// start a group now, so a member needs a way to undo one without going looking
+// for an admin -- and until they can, the mistake is holding one of the
+// community's group slots.
+router.delete('/:groupId', deleteGroup)
+
 router.delete('/:groupId/members/me', leaveGroup)
 router.patch('/:groupId/visibility', setVisibility)
 router.post('/:groupId/invite', rotateInvite)
