@@ -7,7 +7,12 @@ import Book from '../models/Books.js'
 import ReadingSession from '../models/readingSession.js'
 import UserStats from '../models/userStatistics.js'
 import AdminInvite from '../models/AdminInvite.js'
-import { ADMIN_ROLES, capabilitiesOf, type AdminRole } from '../models/adminRole.js'
+import {
+  ADMIN_ROLES,
+  effectiveCapabilities,
+  FALLBACK_ADMIN_ROLE,
+  type AdminRole,
+} from '../models/adminRole.js'
 import { sendAdminInvite } from '../services/sendAdminInvite.js'
 
 const errMessage = (error: unknown): string =>
@@ -42,15 +47,18 @@ export const getMe = async (req: Request, res: Response) => {
       for the panel to infer from a role name. A screen that hides a control
       it guessed at will eventually guess wrong in the generous direction.
 
-      Falls back to manager for accounts predating roles -- the same default
-      the capability middleware uses, so the panel and the server never
-      disagree about what is allowed.
+      Falls back to manager for accounts predating roles -- through the same
+      function the capability middleware uses, so the panel and the server
+      never disagree about what is allowed. `effectiveCapabilities` is the
+      part that matters: the fallback role is shown, but a capability the
+      fallback does not confer is not listed, or the panel would offer a
+      control the server refuses.
     */
-    const adminRole = (admin.adminRole as AdminRole | undefined) ?? 'manager'
+    const recorded = admin.adminRole as AdminRole | undefined
 
     return res.json({
-      admin: { ...admin, adminRole },
-      capabilities: capabilitiesOf(adminRole),
+      admin: { ...admin, adminRole: recorded ?? FALLBACK_ADMIN_ROLE },
+      capabilities: effectiveCapabilities(recorded),
     })
   } catch (error) {
     return res.status(500).json({ message: errMessage(error) })

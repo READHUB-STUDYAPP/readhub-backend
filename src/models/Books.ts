@@ -1,6 +1,111 @@
-import mongoose, { Schema, Document, Model, Types } from 'mongoose'
+import mongoose, { Schema, Document, Model, Types, type QueryFilter } from 'mongoose'
 
 export type BookStatus = 'reading' | 'completed' | 'plan to read'
+
+/**
+ * Where a book's listing stands with review.
+ *
+ * A listing is a book offered to readers by its author, and from here on it
+ * reaches them only once a human has looked at it. The states are the review's
+ * own, not the book's: the book and everybody's copies of it exist throughout.
+ *
+ *   draft      the author is still writing it. Nobody else sees it.
+ *   pending    submitted, waiting for an administrator.
+ *   approved   checked. The only state a buyer ever sees.
+ *   rejected   turned down, with a reason the author is told.
+ *   delisted   withdrawn after approval, by the author or by us. Readers who
+ *              already have the book keep it -- see `unlistBook`.
+ */
+export const BOOK_LISTING_STATUSES = [
+  'draft',
+  'pending',
+  'approved',
+  'rejected',
+  'delisted',
+] as const
+
+export type BookListingStatus = (typeof BOOK_LISTING_STATUSES)[number]
+
+/**
+ * Matches the listings a buyer may see.
+ *
+ * The `$exists: false` arm is the part that matters. Listings made before
+ * review existed carry no status, and they are already in front of readers.
+ * Filtering on `listingStatus: 'approved'` alone would have made every one of
+ * them vanish the moment this deployed -- a review queue is not a reason to
+ * take away something somebody already had. New listings are written with an
+ * explicit status, so the exemption only ever covers the ones that predate it.
+ */
+export const approvedListingFilter: QueryFilter<IBook> = {
+  $or: [{ listingStatus: 'approved' }, { listingStatus: { $exists: false } }],
+}
+
+/** A listing a human looked at and refused. Never in front of a reader again. */
+const REFUSED_LISTING = {
+  listingStatus: { $in: ['rejected', 'delisted'] as BookListingStatus[] },
+}
+
+/**
+ * A listing that review has not passed, and that only review ever made public.
+ *
+ * The second half is the part that took a bug to learn. `isPublic` has two
+ * possible authors: the review, and the reader who shared their own upload
+ * before ever listing it. Lowering it on every undecided listing would take
+ * away a share the reader made themselves, which nobody asked us to touch;
+ * leaving it raised on all of them lets an approval that was later withdrawn
+ * go on being visible. `listingRaisedPublic` records which of the two put it
+ * there, so only the review's own doing is undone.
+ */
+const AWAITING_REVIEW = {
+  listingStatus: { $in: ['draft', 'pending'] as BookListingStatus[] },
+  listingRaisedPublic: true,
+}
+
+/**
+ * A book that is being SOLD, not shared.
+ *
+ * Explore hands out permanent free copies of whatever it shows. A priced
+ * listing in that stream is a paid book given away, so it is excluded until
+ * there is a purchase path to send a reader down instead.
+ */
+const FOR_SALE = { authorProfile: { $exists: true }, priceMinor: { $gt: 0 } }
+
+/**
+ * Matches the books Explore may show, and that a reader may take a free copy of.
+ *
+ * Every reader-facing surface outside an author's own page keys on this rather
+ * than on `isPublic` alone. `isPublic` is a flag approval raises, so a surface
+ * that reads it by itself shows books review turned down, books review has not
+ * seen, and books that are for sale -- and `addToLibrary` then copies the
+ * file, free and permanently, to whoever asked.
+ */
+export const freeToAddFilter: QueryFilter<IBook> = {
+  isPublic: true,
+  $nor: [REFUSED_LISTING, AWAITING_REVIEW, FOR_SALE],
+}
+
+/**
+ * Whether this book is an author's listing with a price on it.
+ *
+ * Checked again after a document has been read, so a reader asking for one by
+ * id is told it is for sale rather than told it does not exist.
+ */
+export function isPaidListing(
+  book: Pick<IBook, 'authorProfile' | 'priceMinor'> | null | undefined,
+): boolean {
+  return Boolean(book?.authorProfile) && (book?.priceMinor ?? 0) > 0
+}
+
+/**
+ * The most a listing may cost, in minor units. ~5,000,000 major units.
+ *
+ * An upper bound and not a business opinion about book prices. Without one a
+ * price of `Number.MAX_SAFE_INTEGER` is accepted, `price * bps` leaves double
+ * precision inside `splitPrice`, and the split it returns is arithmetic nobody
+ * can audit -- 100% commission paying out one kobo, on a listing of ninety
+ * trillion naira that was a typo in the first place.
+ */
+export const MAX_PRICE_MINOR = 500_000_000
 
 export interface IBook extends Document {
   title: string
@@ -34,6 +139,25 @@ export interface IBook extends Document {
   priceMinor?: number
   currency?: string
   listedAt?: Date
+  /**
+   * Review state of the listing. Only meaningful beside `authorProfile`: a
+   * reader's own upload is not a listing and never carries one.
+   */
+  listingStatus?: BookListingStatus
+  /** When the author last sent it for review. Resets on every resubmission. */
+  listingSubmittedAt?: Date
+  listingReviewedAt?: Date
+  listingReviewedBy?: Types.ObjectId
+  /** Why it was turned down. For the author to act on, never shown to readers. */
+  listingRejectionReason?: string
+  /**
+   * True when it was the APPROVAL that made this book public.
+   *
+   * Absent or false means the uploader had already shared it as an ordinary
+   * reader, and a later rejection leaves that share alone: what was refused
+   * was the offer to sell, not the sharing somebody did for themselves.
+   */
+  listingRaisedPublic?: boolean
   /** Running aggregate of bookReview, so a listing need not count them. */
   ratingSum: number
   ratingCount: number
@@ -80,9 +204,39 @@ const bookSchema = new Schema<IBook>(
     genre: { type: String, trim: true },
     language: { type: String, trim: true },
     readingLevel: { type: String, trim: true },
-    priceMinor: { type: Number, min: 0 },
+    /*
+      Zero is a price, not a missing one. A free book is a listing an author
+      meant to make, so the floor is 0 rather than 1, and the integer check is
+      explicit: `min: 0` alone would happily store 199.5 kobo.
+    */
+    priceMinor: {
+      type: Number,
+      min: 0,
+      max: MAX_PRICE_MINOR,
+      validate: { validator: Number.isInteger, message: 'A price is whole minor units' },
+    },
     currency: { type: String, default: 'NGN' },
     listedAt: { type: Date },
+    /*
+      Deliberately without a schema default.
+
+      A default would be written onto every listing that predates review the
+      first time its document was saved, which is exactly the silent
+      reclassification `approvedListingFilter` exists to avoid. A listing's
+      status is set by the handler that put it in that state, or it is absent
+      and grandfathered.
+    */
+    listingStatus: { type: String, enum: BOOK_LISTING_STATUSES, index: true },
+    listingSubmittedAt: { type: Date },
+    listingReviewedAt: { type: Date },
+    listingReviewedBy: { type: Schema.Types.ObjectId, ref: 'User' },
+    listingRejectionReason: { type: String, maxlength: 500 },
+    /*
+      No default, for the same reason `listingStatus` has none: writing `false`
+      onto every listing that predates review would be a claim about who made
+      those books public, and we do not know.
+    */
+    listingRaisedPublic: { type: Boolean },
     ratingSum: { type: Number, default: 0, min: 0 },
     ratingCount: { type: Number, default: 0, min: 0 },
     isPublic: {
@@ -105,6 +259,10 @@ const bookSchema = new Schema<IBook>(
   },
   { timestamps: true },
 )
+
+// The review queue: pending listings, oldest first. Without this it is a
+// collection scan over every book in the system to find the handful waiting.
+bookSchema.index({ listingStatus: 1, listingSubmittedAt: 1 })
 
 const Book: Model<IBook> = mongoose.model<IBook>('Book', bookSchema)
 
