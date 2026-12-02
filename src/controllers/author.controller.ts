@@ -4,7 +4,7 @@ import AuthorFollow from '../models/authorFollow.js'
 import AuthorProfile from '../models/authorProfile.js'
 import KycSubmission from '../models/kycSubmission.js'
 import { audit } from '../services/audit.js'
-import Book, { approvedListingFilter } from '../models/Books.js'
+import Book, { approvedListingFilter, MAX_PRICE_MINOR } from '../models/Books.js'
 import { currentCommissionBps, splitPrice } from '../models/commissionSetting.js'
 import { isSupportedCurrency } from '../models/money.js'
 import BookReview from '../models/bookReview.js'
@@ -33,6 +33,21 @@ import { notifyMany } from '../services/notification.service.js'
 const errMessage = (error: unknown) => (error instanceof Error ? error.message : 'Unknown error')
 
 const param = (value: unknown): string => (Array.isArray(value) ? value[0] : String(value ?? ''))
+
+/**
+ * The listings of one author that a stranger may see.
+ *
+ * Written once and used by both the page and the count beside it. They
+ * disagreed before: the page filtered on review, the count did not, so an
+ * author whose five submissions were all rejected advertised "5 books" over a
+ * page that listed none -- and the number told the public that rejected
+ * submissions existed, which is the author's business and nobody else's.
+ */
+const publicListingsOf = <T,>(profileId: T) => ({
+  authorProfile: profileId,
+  isPublic: true,
+  ...approvedListingFilter,
+})
 
 /* -------------------------------------------------------------- profiles */
 
@@ -118,11 +133,7 @@ export const getAuthor = async (req: Request, res: Response) => {
 
     // Approved listings only. A book waiting on review, or turned down, is
     // not on this page -- which is the whole point of there being a review.
-    const books = await Book.find({
-      authorProfile: profile._id,
-      isPublic: true,
-      ...approvedListingFilter,
-    })
+    const books = await Book.find(publicListingsOf(profile._id))
       .sort({ listedAt: -1 })
       .select('title coverImageUrl synopsis genre pages priceMinor currency ratingSum ratingCount')
       .lean()
@@ -202,6 +213,17 @@ export const getPriceSplit = async (req: Request, res: Response) => {
   try {
     if (!req.user?.id) return res.status(401).json({ message: 'Unauthorized' })
 
+    /*
+      An author's question, so it asks for an author.
+
+      The rate is a commercial term between ReadHub and the people who sell
+      here. `authenticate` alone let any reader with a session read it off a
+      route that sits among the author-only ones, which was never the
+      intention of putting it there.
+    */
+    const profile = await AuthorProfile.findOne({ user: req.user.id }).select('_id').lean()
+    if (!profile) return res.status(404).json({ message: 'Create your author profile first' })
+
     const price = readPriceMinor(req.query.priceMinor)
     if ('error' in price) return res.status(400).json({ message: price.error })
 
@@ -236,8 +258,45 @@ function readPriceMinor(input: unknown): { value: number } | { error: string } {
     return { error: 'A price is a whole number of minor units (kobo), not a decimal' }
   }
   if (value < 0) return { error: 'A price cannot be negative. Use 0 for a free book.' }
+  /*
+    A ceiling as well as a floor. `Number.isSafeInteger` accepts nine
+    quadrillion kobo, and at that size `price * bps` inside `splitPrice`
+    leaves exact double precision: the split stops being checkable arithmetic
+    and starts being whatever floating point produced. The bound also catches
+    the ordinary version of this, which is an author typing naira into a field
+    that wants kobo.
+  */
+  if (value > MAX_PRICE_MINOR) {
+    return { error: `A price is at most ${MAX_PRICE_MINOR} minor units. Prices are in kobo.` }
+  }
 
   return { value }
+}
+
+/**
+ * One of a listing's text fields, out of a request.
+ *
+ * Absent from the body means "leave what is stored": a client sending only a
+ * price is editing only the price, and reading `body.synopsis` unconditionally
+ * turned that into deleting the author's own description of their own book. An
+ * explicit null or empty string still clears it, because that is somebody
+ * choosing to remove it.
+ *
+ * Normalised to a trimmed string so that what is stored and what was submitted
+ * are the same kind of thing when the two are compared.
+ */
+function readListingText(
+  body: Record<string, unknown>,
+  key: string,
+  stored: string | undefined,
+): string | undefined {
+  if (!Object.prototype.hasOwnProperty.call(body ?? {}, key)) return stored
+
+  const raw = body[key]
+  if (raw === undefined || raw === null) return undefined
+
+  const value = String(raw).trim()
+  return value.length > 0 ? value : undefined
 }
 
 /**
@@ -267,10 +326,28 @@ export const listBook = async (req: Request, res: Response) => {
       return res.status(403).json({ message: 'Your author profile is not verified yet' })
     }
 
-    const { bookId, synopsis, genre, language, readingLevel, priceMinor, currency } = req.body
+    const { bookId, priceMinor, currency } = req.body
 
     const book = await Book.findOne({ _id: bookId, uploadedBy: req.user.id })
     if (!book) return res.status(404).json({ message: 'Book not found' })
+
+    /*
+      `uploadedBy` is not ownership of the WORK, only of this row.
+
+      Adding a book from Explore creates a real Book document owned by the
+      copier, carrying the original's `fileUrl` and a `sourceBookId` pointing
+      back at it. So a verified author could take somebody else's novel from
+      Explore and list the copy: a reviewer would see a plausible title, cover
+      and blurb with nothing at all marking it as a copy, approve it, and the
+      first author's book would be on sale under the second one's pen name.
+      `sourceBookId` is the one field that tells them apart, so it is checked
+      here rather than left for a human to notice.
+    */
+    if (book.sourceBookId) {
+      return res.status(400).json({
+        message: 'This is a copy of somebody else’s book. List a file you uploaded yourself.',
+      })
+    }
 
     if (currency !== undefined && !isSupportedCurrency(currency)) {
       return res.status(400).json({ message: 'That currency is not supported' })
@@ -283,6 +360,12 @@ export const listBook = async (req: Request, res: Response) => {
       nextPrice = parsed.value
     }
 
+    const nextSynopsis = readListingText(req.body, 'synopsis', book.synopsis)
+    const nextGenre = readListingText(req.body, 'genre', book.genre)
+    const nextLanguage = readListingText(req.body, 'language', book.language)
+    const nextReadingLevel = readListingText(req.body, 'readingLevel', book.readingLevel)
+    const nextCurrency = currency ? String(currency) : book.currency
+
     /*
       Whether a reviewer would have to look again.
 
@@ -291,26 +374,56 @@ export const listBook = async (req: Request, res: Response) => {
       description does go back to the queue: an approval that survived any
       later edit would mean approving one book and then selling a different
       one at a different price, which is the obvious way around the review.
+
+      Compared against the NORMALISED next values rather than the raw body.
+      Mongoose casts what it stores, so a client that once sent `genre: 5`
+      stored `"5"`, and `"5" !== 5` made every later identical resubmission
+      look like a change -- knocking a live listing back into the queue on
+      every save, for ever.
     */
     const changed =
-      book.synopsis !== synopsis ||
-      book.genre !== genre ||
-      book.language !== language ||
-      book.readingLevel !== readingLevel ||
+      book.synopsis !== nextSynopsis ||
+      book.genre !== nextGenre ||
+      book.language !== nextLanguage ||
+      book.readingLevel !== nextReadingLevel ||
       book.priceMinor !== nextPrice ||
-      (currency !== undefined && book.currency !== currency)
+      book.currency !== nextCurrency
 
     const previousStatus = book.listingStatus
-    const wasLive = previousStatus === 'approved' || previousStatus === undefined
+    /*
+      Was this already a listing before this call?
+
+      It matters because of the grandfather arm. A listing made before review
+      existed carries no status, and an unchanged resubmission of one must not
+      write a decision no administrator ever made -- so absent counts as live.
+      `previousStatus === undefined` on its own also made that true of a book
+      that had never been listed at ALL: every listing field on a fresh upload
+      is absent, so a submission that omitted them compared equal, `changed`
+      was false, and the listing went live with no status, no reviewer, and
+      invisible to a queue that filters on one. `authorProfile` is what
+      separates the two -- a listing that predates review has it, a book being
+      listed for the first time does not yet.
+    */
+    const wasListed = Boolean(book.authorProfile)
+    const wasLive = wasListed && (previousStatus === 'approved' || previousStatus === undefined)
     const asDraft = req.body?.draft === true
 
     book.authorProfile = profile._id
-    book.synopsis = synopsis
-    book.genre = genre
-    book.language = language
-    book.readingLevel = readingLevel
+    /*
+      Assigned from the normalised values, and only where the author actually
+      said something. These were unconditional reads of the body, so a client
+      that sent nothing but a price -- which is exactly what a price edit
+      looks like -- wiped the synopsis, genre, language and reading level off
+      the document, then counted them as changes and sent the listing back to
+      the queue. The price fields already had this treatment; the text ones
+      did not, and the text is the part the author wrote.
+    */
+    book.synopsis = nextSynopsis
+    book.genre = nextGenre
+    book.language = nextLanguage
+    book.readingLevel = nextReadingLevel
     book.priceMinor = nextPrice
-    if (currency) book.currency = currency
+    if (currency) book.currency = nextCurrency
     if (!book.listedAt) book.listedAt = new Date()
 
     let submitted = false
@@ -339,7 +452,7 @@ export const listBook = async (req: Request, res: Response) => {
 
     await AuthorProfile.updateOne(
       { _id: profile._id },
-      { $set: { bookCount: await Book.countDocuments({ authorProfile: profile._id }) } },
+      { $set: { bookCount: await Book.countDocuments(publicListingsOf(profile._id)) } },
     )
 
     if (submitted) {
@@ -391,7 +504,12 @@ export const unlistBook = async (req: Request, res: Response) => {
     const bookId = param(req.params.bookId)
     const book = await Book.findOneAndUpdate(
       { _id: bookId, uploadedBy: req.user.id },
-      { $set: { isPublic: false, listingStatus: 'delisted' }, $unset: { listedAt: 1 } },
+      {
+        $set: { isPublic: false, listingStatus: 'delisted' },
+        // `listingRaisedPublic` goes with it: it records that an approval is
+        // what made this book public, and that has stopped being true of it.
+        $unset: { listedAt: 1, listingRaisedPublic: 1 },
+      },
       { new: true },
     )
     if (!book) return res.status(404).json({ message: 'Book not found' })

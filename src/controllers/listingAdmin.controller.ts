@@ -66,9 +66,21 @@ export const adminListBookListings = async (req: Request, res: Response) => {
     const page = Math.max(1, Number(param(req.query.page)) || 1)
     const limit = Math.min(50, Math.max(1, Number(param(req.query.limit)) || 20))
 
+    /*
+      'all' includes the listings that carry no status at all.
+
+      Those are the ones made before review existed. `approvedListingFilter`
+      treats them as visible to readers, so a reviewer who has to act on one
+      needs a screen it appears on -- and `{ $in: [...] }` matches neither an
+      absent field nor anything else, so there was none. They are listings in
+      front of readers that no administrator could see.
+    */
     const filter: Record<string, unknown> =
       status === 'all'
-        ? { listingStatus: { $in: reviewable } }
+        ? {
+            authorProfile: { $exists: true },
+            $or: [{ listingStatus: { $in: reviewable } }, { listingStatus: { $exists: false } }],
+          }
         : { listingStatus: status }
 
     const [rows, total, rateBps] = await Promise.all([
@@ -104,6 +116,14 @@ export const adminListBookListings = async (req: Request, res: Response) => {
         listingReviewedAt: book.listingReviewedAt,
         listingRejectionReason: book.listingRejectionReason,
         author: book.authorProfile,
+        /*
+          Surfaced because it is the one field that distinguishes a book its
+          author uploaded from a copy taken out of Explore. Listing a copy is
+          refused at submission now, but a reviewer deciding an older row
+          should still be able to see it rather than approve somebody else's
+          novel under this pen name.
+        */
+        sourceBookId: book.sourceBookId,
       })),
       page,
       total,
@@ -142,30 +162,76 @@ export const adminDecideBookListing = async (req: Request, res: Response) => {
       return res.status(400).json({ message: 'Say why, so the author can put it right' })
     }
 
-    const book = await Book.findById(bookId)
-    if (!book) return res.status(404).json({ message: 'No such listing' })
-    if (!book.authorProfile) {
+    const existing = await Book.findById(bookId)
+    if (!existing) return res.status(404).json({ message: 'No such listing' })
+    if (!existing.authorProfile) {
       return res.status(400).json({ message: 'That book is not an author listing' })
     }
-    if (book.listingStatus !== 'pending') {
+
+    const now = new Date()
+
+    /*
+      The guard is the WRITE, not a read before it.
+
+      This was `findById` -> check 'pending' -> mutate -> `save()`, which is
+      precisely the case the 409 below says it handles and does not: two
+      administrators who open the queue together both read 'pending', both
+      pass the check, and both write. One approving while the other rejects
+      could leave `listingStatus: 'rejected'` beside `isPublic: true`, the
+      author holding both "Your book is live" and "Your listing needs
+      changes", the followers told about a book that was refused, and two
+      contradictory audit rows with nothing to say which one took effect.
+      Matching on 'pending' inside the update makes the second one a no-op.
+    */
+    const set: Record<string, unknown> = {
+      listingStatus: approve ? 'approved' : 'rejected',
+      listingReviewedAt: now,
+      listingReviewedBy: new Types.ObjectId(req.user.id),
+    }
+    const unset: Record<string, unknown> = {}
+
+    if (approve) {
+      // The one place `isPublic` is raised for a listing.
+      set.isPublic = true
+      if (!existing.listedAt) set.listedAt = now
+      /*
+        Recorded only when the approval is what raised it. If the author had
+        already shared the book as an ordinary reader, that share is theirs
+        and is not the review's to take back later.
+      */
+      if (!existing.isPublic) set.listingRaisedPublic = true
+      unset.listingRejectionReason = 1
+    } else {
+      set.listingRejectionReason = reason
+      /*
+        A rejection now takes back what the approval gave, and only that.
+
+        Leaving `isPublic` raised meant a listing could end at
+        `listingStatus: 'rejected'` and still be public -- which, while every
+        reader-facing query keyed on `isPublic` alone, left a book a human had
+        looked at and refused being listed, recommended and copied for ever,
+        with no lever short of delisting it. The reason it was left alone was
+        that nothing could tell a reader's own share from an `isPublic` a past
+        approval had raised. `listingRaisedPublic` is that distinction, so the
+        reader's share survives and the approval's does not.
+      */
+      if (existing.listingRaisedPublic) {
+        set.isPublic = false
+        unset.listingRaisedPublic = 1
+      }
+    }
+
+    const book = await Book.findOneAndUpdate(
+      { _id: existing._id, listingStatus: 'pending' },
+      Object.keys(unset).length ? { $set: set, $unset: unset } : { $set: set },
+      { new: true },
+    )
+    if (!book) {
       // Not an error worth hiding: two administrators opening the same queue
       // is routine, and the second deserves to be told rather than to
       // silently overwrite the first one's decision.
       return res.status(409).json({ message: 'That listing has already been decided' })
     }
-
-    book.listingStatus = approve ? 'approved' : 'rejected'
-    book.listingReviewedAt = new Date()
-    book.listingReviewedBy = new Types.ObjectId(req.user.id)
-    book.listingRejectionReason = approve ? undefined : reason
-    if (approve) {
-      // The one place `isPublic` is raised for a listing. Rejection leaves it
-      // alone rather than lowering it: a book the author had already shared
-      // as a reader stays shared, since that was never what was refused.
-      book.isPublic = true
-      if (!book.listedAt) book.listedAt = new Date()
-    }
-    await book.save()
 
     const profile = await AuthorProfile.findById(book.authorProfile).lean()
 
@@ -251,18 +317,67 @@ export const adminDelistBook = async (req: Request, res: Response) => {
       return res.status(400).json({ message: 'Say why: the author is told, and so is the log' })
     }
 
-    const book = await Book.findById(bookId)
-    if (!book) return res.status(404).json({ message: 'No such listing' })
-    if (!book.authorProfile) {
+    const existing = await Book.findById(bookId)
+    if (!existing) return res.status(404).json({ message: 'No such listing' })
+    if (!existing.authorProfile) {
       return res.status(400).json({ message: 'That book is not an author listing' })
     }
 
-    book.listingStatus = 'delisted'
-    book.listingRejectionReason = reason
-    book.listingReviewedAt = new Date()
-    book.listingReviewedBy = new Types.ObjectId(req.user.id)
-    book.isPublic = false
-    await book.save()
+    /*
+      Only something that is actually on sale can be taken off sale.
+
+      Without this, any book with an `authorProfile` could be delisted,
+      including a draft -- the state the queue deliberately refuses to show a
+      reviewer, because a draft is something the author has not asked anybody
+      to look at. It also wrote its reason over the rejection reason of an
+      already-rejected listing, replacing what the author had been told to fix
+      with something else entirely. Pending listings belong in the decision
+      route, where rejecting one carries a reason the author can act on.
+
+      A listing with no status at all is included: those predate review and
+      are in front of readers, so this is the only lever there is on them.
+    */
+    const delistable =
+      existing.listingStatus === 'approved' || existing.listingStatus === undefined
+    if (!delistable) {
+      return res.status(409).json({
+        message:
+          existing.listingStatus === 'pending'
+            ? 'That listing is still waiting on a decision. Reject it instead.'
+            : 'That listing is not on sale',
+      })
+    }
+
+    const set: Record<string, unknown> = {
+      listingStatus: 'delisted',
+      listingRejectionReason: reason,
+      listingReviewedAt: new Date(),
+      listingReviewedBy: new Types.ObjectId(req.user.id),
+    }
+    const unset: Record<string, unknown> = {}
+    /*
+      `isPublic` was lowered unconditionally here, which took away the very
+      reader-share the rejection path goes out of its way to preserve: the two
+      disagreed about the same question. They now give the same answer -- the
+      offer to sell is withdrawn either way, and a share the author made for
+      themselves before ever listing the book is left alone.
+    */
+    if (existing.listingRaisedPublic) {
+      set.isPublic = false
+      unset.listingRaisedPublic = 1
+    }
+
+    const book = await Book.findOneAndUpdate(
+      {
+        _id: existing._id,
+        $or: [{ listingStatus: 'approved' }, { listingStatus: { $exists: false } }],
+      },
+      Object.keys(unset).length ? { $set: set, $unset: unset } : { $set: set },
+      { new: true },
+    )
+    if (!book) {
+      return res.status(409).json({ message: 'That listing is no longer on sale' })
+    }
 
     const profile = await AuthorProfile.findById(book.authorProfile).lean()
 

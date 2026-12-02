@@ -71,8 +71,24 @@ const bookSaleSchema = new Schema<IBookSale>(
       max: MAX_COMMISSION_BPS,
       validate: { validator: Number.isInteger, message: 'A rate is whole basis points' },
     },
-    commissionMinor: { type: Number, required: true, min: 0 },
-    authorEarningsMinor: { type: Number, required: true, min: 0 },
+    /*
+      Whole minor units, checked the same way the price and the rate are.
+      `min: 0` alone would have let the first writer of this collection store
+      a fractional kobo -- a sale line nobody can reconcile against a bank
+      statement, found years later with no way to tell what it should be.
+    */
+    commissionMinor: {
+      type: Number,
+      required: true,
+      min: 0,
+      validate: { validator: Number.isInteger, message: 'A commission is whole minor units' },
+    },
+    authorEarningsMinor: {
+      type: Number,
+      required: true,
+      min: 0,
+      validate: { validator: Number.isInteger, message: 'Earnings are whole minor units' },
+    },
     payment: { type: Schema.Types.ObjectId, ref: 'Payment' },
     soldAt: { type: Date, required: true, default: Date.now },
   },
@@ -81,6 +97,21 @@ const bookSaleSchema = new Schema<IBookSale>(
 
 // "What did this author earn, and over what period?" -- the statement query.
 bookSaleSchema.index({ authorProfile: 1, soldAt: -1 })
+
+/*
+  One sale per buyer per book, and one sale per payment.
+
+  Put here before anything writes to this collection, because the failure it
+  prevents cannot be cleaned up afterwards: a checkout retried on a flaky
+  connection writes a second row, and the author's earnings are counted twice
+  in every statement from then on. A unique index refuses the duplicate at the
+  database rather than relying on every future caller remembering to look
+  first. `payment` is sparse because it is absent until purchases exist, and a
+  plain unique index would collide every row whose payment is null against
+  every other.
+*/
+bookSaleSchema.index({ book: 1, buyer: 1 }, { unique: true })
+bookSaleSchema.index({ payment: 1 }, { unique: true, sparse: true })
 
 const BookSale: Model<IBookSale> = mongoose.model<IBookSale>('BookSale', bookSaleSchema)
 

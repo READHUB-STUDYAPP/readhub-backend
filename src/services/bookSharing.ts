@@ -1,6 +1,6 @@
 import { Types } from 'mongoose'
 
-import Book, { type IBook } from '../models/Books.js'
+import Book, { freeToAddFilter, isPaidListing, type IBook } from '../models/Books.js'
 
 /**
  * The same book, in two libraries.
@@ -101,12 +101,20 @@ export async function shareableRootOf(
 ): Promise<(IBook & { _id: Types.ObjectId }) | null> {
   const root = await rootOf(bookId)
   if (!root) return null
-  return root.isPublic ? root : null
+  /*
+    `isPublic` alone used to be the whole test, and it is not enough any more.
+    Approving a listing raises that flag, so a book on sale -- or one review
+    later refused -- would have been copied from here exactly as a shared
+    upload is. The same rule Explore uses decides it, in one place.
+  */
+  const shareable = await Book.findOne({ _id: root._id, ...freeToAddFilter })
+    .lean<IBook & { _id: Types.ObjectId }>()
+  return shareable
 }
 
 export type CopyOutcome =
   | { ok: true; book: IBook & { _id: Types.ObjectId }; created: boolean }
-  | { ok: false; reason: 'not-found' | 'private' }
+  | { ok: false; reason: 'not-found' | 'private' | 'for-sale' }
 
 /**
  * Puts a copy of a shared book into a reader's library.
@@ -126,8 +134,11 @@ export async function copyForReader(
 
   const source = await shareableRootOf(bookId)
   if (!source) {
-    const anything = await Book.exists({ _id: bookId })
-    return { ok: false, reason: anything ? 'private' : 'not-found' }
+    const root = await rootOf(bookId)
+    if (!root) return { ok: false, reason: 'not-found' }
+    // A book somebody is selling is refused in its own terms. "Private" would
+    // be a lie, and the pair would keep trying.
+    return { ok: false, reason: isPaidListing(root) ? 'for-sale' : 'private' }
   }
 
   if (String(source.uploadedBy) === String(userId)) {

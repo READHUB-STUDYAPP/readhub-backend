@@ -149,6 +149,44 @@ export function capabilitiesOf(role: AdminRole | undefined | null): AdminCapabil
   return [...(GRANTS[role] ?? [])]
 }
 
+/**
+ * The role assumed for an administrator whose account has none recorded.
+ *
+ * The accounts that predate roles. Manager is the tier that can run the
+ * product but cannot invite administrators or halt payments, which is the
+ * right thing to assume about somebody whose access was granted before those
+ * powers were separable.
+ */
+export const FALLBACK_ADMIN_ROLE: AdminRole = 'manager'
+
+/**
+ * Capabilities the fallback does NOT confer.
+ *
+ * The fallback exists to grandfather what an account could already do, and it
+ * quietly hands over anything later added to `manager` as well. Adding
+ * `commission.manage` there gave every pre-roles administrator the power to
+ * change what authors are paid -- a thing that did not exist when their access
+ * was granted, so nobody ever decided they should have it. Capabilities listed
+ * here are granted only to a role somebody chose. Nothing is taken away by
+ * that: there was nothing there to take.
+ */
+export const GRANTED_BY_ROLE_ONLY: AdminCapability[] = ['commission.manage']
+
+/**
+ * What an administrator may actually do, given the role recorded on their
+ * account -- or the absence of one.
+ *
+ * The single answer, used by the capability middleware and by the panel's own
+ * `/me`, so a screen never offers a control the server will refuse.
+ */
+export function effectiveCapabilities(
+  recorded: AdminRole | undefined | null,
+): AdminCapability[] {
+  const granted = capabilitiesOf(recorded ?? FALLBACK_ADMIN_ROLE)
+  if (recorded) return granted
+  return granted.filter((capability) => !GRANTED_BY_ROLE_ONLY.includes(capability))
+}
+
 /** For the invite screen, newest-tier-last so the list reads as it escalates. */
 export const ADMIN_ROLE_LABELS: Record<AdminRole, { label: string; description: string }> = {
   support: {

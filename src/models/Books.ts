@@ -40,6 +40,73 @@ export const approvedListingFilter: QueryFilter<IBook> = {
   $or: [{ listingStatus: 'approved' }, { listingStatus: { $exists: false } }],
 }
 
+/** A listing a human looked at and refused. Never in front of a reader again. */
+const REFUSED_LISTING = {
+  listingStatus: { $in: ['rejected', 'delisted'] as BookListingStatus[] },
+}
+
+/**
+ * A listing that review has not passed, and that only review ever made public.
+ *
+ * The second half is the part that took a bug to learn. `isPublic` has two
+ * possible authors: the review, and the reader who shared their own upload
+ * before ever listing it. Lowering it on every undecided listing would take
+ * away a share the reader made themselves, which nobody asked us to touch;
+ * leaving it raised on all of them lets an approval that was later withdrawn
+ * go on being visible. `listingRaisedPublic` records which of the two put it
+ * there, so only the review's own doing is undone.
+ */
+const AWAITING_REVIEW = {
+  listingStatus: { $in: ['draft', 'pending'] as BookListingStatus[] },
+  listingRaisedPublic: true,
+}
+
+/**
+ * A book that is being SOLD, not shared.
+ *
+ * Explore hands out permanent free copies of whatever it shows. A priced
+ * listing in that stream is a paid book given away, so it is excluded until
+ * there is a purchase path to send a reader down instead.
+ */
+const FOR_SALE = { authorProfile: { $exists: true }, priceMinor: { $gt: 0 } }
+
+/**
+ * Matches the books Explore may show, and that a reader may take a free copy of.
+ *
+ * Every reader-facing surface outside an author's own page keys on this rather
+ * than on `isPublic` alone. `isPublic` is a flag approval raises, so a surface
+ * that reads it by itself shows books review turned down, books review has not
+ * seen, and books that are for sale -- and `addToLibrary` then copies the
+ * file, free and permanently, to whoever asked.
+ */
+export const freeToAddFilter: QueryFilter<IBook> = {
+  isPublic: true,
+  $nor: [REFUSED_LISTING, AWAITING_REVIEW, FOR_SALE],
+}
+
+/**
+ * Whether this book is an author's listing with a price on it.
+ *
+ * Checked again after a document has been read, so a reader asking for one by
+ * id is told it is for sale rather than told it does not exist.
+ */
+export function isPaidListing(
+  book: Pick<IBook, 'authorProfile' | 'priceMinor'> | null | undefined,
+): boolean {
+  return Boolean(book?.authorProfile) && (book?.priceMinor ?? 0) > 0
+}
+
+/**
+ * The most a listing may cost, in minor units. ~5,000,000 major units.
+ *
+ * An upper bound and not a business opinion about book prices. Without one a
+ * price of `Number.MAX_SAFE_INTEGER` is accepted, `price * bps` leaves double
+ * precision inside `splitPrice`, and the split it returns is arithmetic nobody
+ * can audit -- 100% commission paying out one kobo, on a listing of ninety
+ * trillion naira that was a typo in the first place.
+ */
+export const MAX_PRICE_MINOR = 500_000_000
+
 export interface IBook extends Document {
   title: string
   coverImageUrl: string
@@ -83,6 +150,14 @@ export interface IBook extends Document {
   listingReviewedBy?: Types.ObjectId
   /** Why it was turned down. For the author to act on, never shown to readers. */
   listingRejectionReason?: string
+  /**
+   * True when it was the APPROVAL that made this book public.
+   *
+   * Absent or false means the uploader had already shared it as an ordinary
+   * reader, and a later rejection leaves that share alone: what was refused
+   * was the offer to sell, not the sharing somebody did for themselves.
+   */
+  listingRaisedPublic?: boolean
   /** Running aggregate of bookReview, so a listing need not count them. */
   ratingSum: number
   ratingCount: number
@@ -137,6 +212,7 @@ const bookSchema = new Schema<IBook>(
     priceMinor: {
       type: Number,
       min: 0,
+      max: MAX_PRICE_MINOR,
       validate: { validator: Number.isInteger, message: 'A price is whole minor units' },
     },
     currency: { type: String, default: 'NGN' },
@@ -155,6 +231,12 @@ const bookSchema = new Schema<IBook>(
     listingReviewedAt: { type: Date },
     listingReviewedBy: { type: Schema.Types.ObjectId, ref: 'User' },
     listingRejectionReason: { type: String, maxlength: 500 },
+    /*
+      No default, for the same reason `listingStatus` has none: writing `false`
+      onto every listing that predates review would be a claim about who made
+      those books public, and we do not know.
+    */
+    listingRaisedPublic: { type: Boolean },
     ratingSum: { type: Number, default: 0, min: 0 },
     ratingCount: { type: Number, default: 0, min: 0 },
     isPublic: {
