@@ -131,7 +131,26 @@ export interface AuditInput {
  * blank where the name should be -- which is the one entry somebody is most
  * likely to be looking for.
  */
-export async function audit(req: Request, input: AuditInput): Promise<void> {
+export async function audit(
+  req: Request,
+  input: AuditInput,
+  options?: {
+    /*
+      Rethrow instead of swallowing.
+
+      The default is to swallow, and for almost everything that is right: the
+      action already happened, and failing the response because the note about
+      it could not be filed would be worse than the missing note.
+
+      A handful of actions invert that. Opening somebody's identity document
+      is one: there, the audit entry is not a note about something that
+      already happened, it is the precondition for letting it happen at all.
+      An unaccountable look at a passport is worse than a reviewer being told
+      to try again, so that caller asks for the failure.
+    */
+    strict?: boolean
+  },
+): Promise<void> {
   try {
     const actorId = req.user?.id
 
@@ -160,10 +179,9 @@ export async function audit(req: Request, input: AuditInput): Promise<void> {
       expiresAt: expiryFor(input.category),
     })
   } catch (error) {
-    // Never rethrown. The action itself already happened, and failing the
-    // response because the note about it could not be filed would be worse
-    // than the missing note.
     console.error('[audit] could not record an entry', { action: input.action, error })
+    // Only where the caller has said the entry gates the action.
+    if (options?.strict) throw error
   }
 }
 
@@ -249,6 +267,22 @@ export const AUDIT_ACTIONS: { action: string; category: AuditCategory; label: st
   { action: 'member.removed', category: 'privileged', label: 'Member removed' },
   { action: 'community.deleted', category: 'privileged', label: 'Community deleted' },
   { action: 'community.rules.updated', category: 'privileged', label: 'Community rules updated' },
+  { action: 'author.kyc.submitted', category: 'privileged', label: 'Author identity submitted' },
+  { action: 'author.kyc.approved', category: 'privileged', label: 'Author identity approved' },
+  { action: 'author.kyc.rejected', category: 'privileged', label: 'Author identity rejected' },
+  /*
+    Looking at the document is its own event, not a detail of the decision.
+    A reviewer may open an identity document and decide nothing, and that is
+    exactly the access worth accounting for afterwards.
+
+    `privileged`, not `security`, and the difference is a TTL: security
+    entries are deleted after 180 days. "Which administrator opened this
+    person's ID" is precisely what a subject-access request or a breach
+    investigation needs years later -- it must not expire on the same horizon
+    as the document it describes.
+  */
+  { action: 'author.kyc.document.viewed', category: 'privileged', label: 'Identity document opened' },
+  { action: 'author.kyc.document.purged', category: 'privileged', label: 'Identity document purged' },
 
   // Money
   { action: 'checkout.started', category: 'money', label: 'Checkout started' },

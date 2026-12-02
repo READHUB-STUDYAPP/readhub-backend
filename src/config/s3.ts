@@ -1,4 +1,10 @@
-import { S3Client, PutObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3'
+import {
+  S3Client,
+  PutObjectCommand,
+  GetObjectCommand,
+  DeleteObjectCommand,
+  HeadObjectCommand,
+} from '@aws-sdk/client-s3'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 import { randomUUID } from 'crypto'
 import dotenv from 'dotenv'
@@ -77,3 +83,60 @@ export const buildKey = (folder: string, userId: string, ext: string): string =>
 
 export { s3, PutObjectCommand, GetObjectCommand }
 export default s3
+
+/* ------------------------------------------------- identity documents ----- */
+
+/**
+ * The private bucket, and why it is a different bucket.
+ *
+ * `S3_BUCKET` carries an anonymous download policy, which is correct for
+ * covers and book files and categorically wrong for a government ID. A key
+ * prefix inside a public-read bucket is public: the object is readable by
+ * anyone who holds or guesses the URL, and nothing warns you.
+ *
+ * This bucket has no anonymous policy at all (see readhub-infra's minio-init).
+ * The only way to read an object in it is a presigned URL minted below, for an
+ * administrator the caller has already checked, and recorded in the audit log.
+ */
+export const S3_PRIVATE_BUCKET = process.env.S3_PRIVATE_BUCKET || 'readhub-private'
+
+/** A short-lived presigned PUT into the private bucket. */
+export const presignPrivatePut = async (
+  key: string,
+  contentType: string,
+  expiresIn = 600,
+): Promise<string> =>
+  getSignedUrl(
+    s3Presign,
+    new PutObjectCommand({ Bucket: S3_PRIVATE_BUCKET, Key: key, ContentType: contentType }),
+    { expiresIn },
+  )
+
+/**
+ * A presigned GET for one identity document.
+ *
+ * Deliberately brief. This URL is a bearer credential for somebody's passport
+ * photograph: anyone holding it can fetch the object until it expires, so it
+ * lives just long enough for a reviewer to open the image once. Two minutes is
+ * ample for that and far too short to be worth passing around.
+ */
+export const presignPrivateGet = async (key: string, expiresIn = 120): Promise<string> =>
+  getSignedUrl(s3Presign, new GetObjectCommand({ Bucket: S3_PRIVATE_BUCKET, Key: key }), {
+    expiresIn,
+  })
+
+/** Removes an object from the private bucket, for the retention sweep. */
+export const deletePrivateObject = async (key: string): Promise<void> => {
+  await s3.send(new DeleteObjectCommand({ Bucket: S3_PRIVATE_BUCKET, Key: key }))
+}
+
+/** Whether an object is really in the private bucket. */
+export const privateObjectExists = async (key: string): Promise<boolean> => {
+  try {
+    await s3.send(new HeadObjectCommand({ Bucket: S3_PRIVATE_BUCKET, Key: key }))
+    return true
+  } catch {
+    // Missing, or not readable by us. Either way it is not evidence.
+    return false
+  }
+}

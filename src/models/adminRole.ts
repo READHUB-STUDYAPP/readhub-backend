@@ -45,6 +45,15 @@ export type AdminCapability =
   | 'admins.manage'
   /** Decide reports, hide profiles. */
   | 'moderation.act'
+  /**
+   * Approve or reject an author's identity, and open the document they sent.
+   *
+   * Separate from `moderation.act` because the thing being handled is
+   * different in kind: a moderator decides whether a post stays up, this
+   * decides whether to open somebody's passport photograph. Support can see
+   * that a submission exists and cannot look at it.
+   */
+  | 'authors.verify'
 
 /**
  * Who may do what.
@@ -66,6 +75,7 @@ const GRANTS: Record<AdminRole, AdminCapability[]> = {
     'audit.read',
     'admins.manage',
     'moderation.act',
+    'authors.verify',
   ],
 
   /*
@@ -81,6 +91,7 @@ const GRANTS: Record<AdminRole, AdminCapability[]> = {
     'billing.reconcile',
     'audit.read',
     'moderation.act',
+    'authors.verify',
   ],
 
   /*

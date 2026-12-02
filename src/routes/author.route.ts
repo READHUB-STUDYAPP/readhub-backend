@@ -15,8 +15,13 @@ import {
   upsertAuthorProfile,
   upsertReview,
 } from '../controllers/author.controller.js'
+import {
+  startKycUpload,
+  submitKyc,
+  myKycStatus,
+} from '../controllers/kyc.controller.js'
 import { authenticate } from '../middlewares/auth.middleware.js'
-import { requireAdmin } from '../middlewares/rbac.js'
+import { requireAdmin, requireCapability } from '../middlewares/rbac.js'
 
 const router = express.Router()
 
@@ -34,7 +39,20 @@ router.use(authenticate)
  */
 router.get('/me', getMyAuthorProfile)
 router.put('/me', upsertAuthorProfile)
+/*
+  Verification used to be this one call: it flipped the profile to `pending`
+  and gave a reviewer a pen name and a biography to decide on, which is not a
+  decision. It stays for clients that have not been updated, and the real
+  route is the three below -- upload a document, submit it, check back.
+*/
 router.post('/me/verify', requestVerification)
+
+/** A presigned PUT into the PRIVATE bucket. The file never touches us. */
+router.post('/me/kyc/upload', startKycUpload)
+/** Files the submission and joins the review queue. */
+router.post('/me/kyc', submitKyc)
+/** Where the author stands, including why they were turned down. */
+router.get('/me/kyc', myKycStatus)
 router.get('/me/dashboard', getAuthorDashboard)
 
 router.post('/me/books', listBook)
@@ -49,8 +67,20 @@ router.delete('/me/books/:bookId', unlistBook)
  *     tags: [Authors]
  *     security: [{ bearerAuth: [] }]
  */
-router.get('/pending', requireAdmin, listPendingAuthors)
-router.patch('/:authorId/verification', requireAdmin, decideAuthorVerification)
+/*
+  Gated on the capability, not merely on being an administrator.
+
+  `support` is deliberately denied `authors.verify` so it cannot open an
+  identity document -- which bought nothing while these two routes, which
+  decide the same question, asked only for `requireAdmin`.
+*/
+router.get('/pending', requireAdmin, requireCapability('authors.verify'), listPendingAuthors)
+router.patch(
+  '/:authorId/verification',
+  requireAdmin,
+  requireCapability('authors.verify'),
+  decideAuthorVerification,
+)
 
 router.get('/', listAuthors)
 router.get('/:authorId', getAuthor)
