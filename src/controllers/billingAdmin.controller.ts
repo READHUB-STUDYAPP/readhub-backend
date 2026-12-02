@@ -2,6 +2,7 @@ import type { Request, Response } from 'express'
 import { Types } from 'mongoose'
 
 import FeatureSetting, {
+  FEATURE_AUDIENCE,
   FEATURE_KEYS,
   FEATURE_KIND,
   FEATURE_LABELS,
@@ -438,21 +439,89 @@ export const adminSetFeatureGate = async (req: Request, res: Response) => {
 
     const gated = Boolean(req.body?.gated)
 
+    /*
+      The sellers, and the free tier they sit above.
+
+      Read once, before the gate is written, because both halves of the guard
+      below need them and because an audit entry is written from the same
+      answer afterwards.
+    */
+    /*
+      Of the right audience, which is the half this used to miss.
+
+      Enforcement picks the plan from the SUBJECT it weighs: `communities.create`
+      is checked against the person and can only be lifted by a reader plan,
+      while `communities.unlimitedGroups` is checked against the community and
+      can only be lifted by a community one. Both are named `communities.*`,
+      and nothing stops an administrator putting either key on either kind of
+      plan. So "some non-free plan sells this" could be satisfied by a plan
+      that nobody affected is able to buy, and the guard below would then
+      measure the wrong free tier as well. `FEATURE_AUDIENCE` is the one
+      answer both halves now use.
+    */
+    const sellers = await Plan.find({
+      active: true,
+      // `$ne: 'free'` rather than `'paid'`, so a plan the backfill has not
+      // reached yet still counts. Refusing to gate because a field is
+      // missing would be a data migration deciding product policy.
+      kind: { $ne: 'free' },
+      audience: FEATURE_AUDIENCE[key],
+      'entitlements.feature': key,
+      flwPlanId: { $exists: true },
+    })
+      .select('name audience')
+      .lean()
+
     if (gated) {
-      const sellable = await Plan.countDocuments({
-        active: true,
-        // `$ne: 'free'` rather than `'paid'`, so a plan the backfill has not
-        // reached yet still counts. Refusing to gate because a field is
-        // missing would be a data migration deciding product policy.
-        kind: { $ne: 'free' },
-        'entitlements.feature': key,
-        flwPlanId: { $exists: true },
-      })
-      if (sellable === 0) {
+      if (sellers.length === 0) {
         return res.status(409).json({
-          message:
-            'No plan on sale includes this feature. Gating it now would take it away with no way to buy it back.',
+          message: `No ${FEATURE_AUDIENCE[key]} plan on sale includes this feature. Gating it now would take it away with no way to buy it back.`,
         })
+      }
+
+      /*
+        The other end of the same question: what does somebody get for nothing?
+
+        For a feature that carries an amount, a free plan that does not mention
+        the key grants ZERO of it -- absence means off, which is the only
+        reading of a missing row that cannot be mistyped into its opposite.
+        That is right for a switch, where off is exactly what free means, and
+        catastrophic for an amount: gating `communities.create` against a free
+        plan with no row for it does not price communities, it stops every
+        free reader creating a single one. A paywall that reads as a broken
+        button.
+
+        So an amount may only be gated once somebody has said, in the panel,
+        how many come free. Zero is a legitimate answer and is accepted --
+        what is refused is nobody having answered. The difference between a
+        row saying `0` and no row at all is the difference between a decision
+        and an oversight, and only one of them should be able to lock people
+        out.
+      */
+      if (FEATURE_KIND[key] === 'amount') {
+        /*
+          The free plan the enforcement will actually read, not the free plans
+          belonging to whatever audiences happen to be selling it. Derived
+          from the key rather than from the sellers for the reason above --
+          and because taking it from the sellers meant a plan with no
+          `audience` recorded put `undefined` into the query, matched no free
+          plan at all, and let the gate through with the question unasked.
+        */
+        const unanswered = await Plan.find({
+          kind: 'free',
+          audience: FEATURE_AUDIENCE[key],
+          'entitlements.feature': { $ne: key },
+        })
+          .select('name')
+          .lean()
+
+        if (unanswered.length > 0) {
+          return res.status(409).json({
+            message: `Set the free allowance first. ${unanswered
+              .map((plan) => plan.name)
+              .join(' and ')} does not say how much of this a free account gets, so gating it now would give them none at all. Zero is a fine answer -- it just has to be one.`,
+          })
+        }
       }
     }
 
@@ -469,15 +538,6 @@ export const adminSetFeatureGate = async (req: Request, res: Response) => {
       it, so the entry records which plans could still sell it at the time --
       the question anybody reviewing this decision will ask first.
     */
-    const sellers = await Plan.find({
-      active: true,
-      kind: { $ne: 'free' },
-      'entitlements.feature': key,
-      flwPlanId: { $exists: true },
-    })
-      .select('name')
-      .lean()
-
     await audit(req, {
       category: 'privileged',
       action: gated ? 'feature.gated' : 'feature.freed',
