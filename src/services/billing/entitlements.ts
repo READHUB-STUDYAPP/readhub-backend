@@ -1,6 +1,10 @@
 import type { Types } from 'mongoose'
 
-import FeatureSetting, { FEATURE_KEYS, type FeatureKey } from '../../models/feature.js'
+import FeatureSetting, {
+  FEATURE_AUDIENCE,
+  FEATURE_KEYS,
+  type FeatureKey,
+} from '../../models/feature.js'
 import Plan, { allowanceOf, audienceFor, type PlanAudience } from '../../models/plan.js'
 import Subscription, { type SubscriptionStatus } from '../../models/subscription.js'
 
@@ -242,7 +246,36 @@ export async function clientLimitsFor(
  */
 export async function may(context: EntitlementContext, feature: FeatureKey): Promise<boolean> {
   const limit = await allowanceFor(context, feature)
-  return limit === null || limit > 0
+  if (limit === null || limit > 0) return true
+
+  /*
+    About to say no. One more question first: is there anything to buy?
+
+    A switch is gated or it is not, and the free plan never lists one -- so
+    the moment a key is gated, every free account loses it. That is the
+    intended shape when a plan sells it. When no plan does, it is not a
+    paywall at all, it is a removal: the client shows an upgrade prompt, the
+    reader taps through to the plans, and nothing there lifts what they just
+    lost.
+
+    `buddies.advancedFilters` is the live example. It has been seeded gated
+    since the payment system arrived -- a record of a restriction that
+    predates it -- so it never passed `adminSetFeatureGate`, which is the one
+    place that asks this question. Nobody ever decided it; a boot script did.
+
+    So the answer is generous rather than wrong, which is the direction every
+    other failure in this layer falls. Enforcement still lands quietly, and
+    starts biting the day somebody puts the feature on a plan -- by which
+    time the prompt has somewhere to send people.
+  */
+  const sellable = await Plan.countDocuments({
+    active: true,
+    kind: { $ne: 'free' },
+    audience: FEATURE_AUDIENCE[feature],
+    'entitlements.feature': feature,
+    flwPlanId: { $exists: true },
+  })
+  return sellable === 0
 }
 
 /**

@@ -55,6 +55,14 @@ const LEGACY_FREE: Record<PlanAudience, PlanEntitlement[]> = {
       reading community, and join as many of other people's as they like --
       while leaving a second one worth paying for. Editable in the panel like
       every other number here, which is the whole point of the file.
+
+      Worth checking against real data before anybody gates this.
+      `scripts/backfillCommunities.ts` created a community per reading group
+      during the migration, so a reader who ran four groups has four
+      communities to their name today without ever having decided to start
+      one. Gating at 1 would meet them with a refusal for something they did
+      not do. The number is a panel edit, not a deploy -- but it is a decision
+      somebody has to make with the counts in front of them.
     */
     { feature: 'communities.create', limit: 1 },
   ],
@@ -184,11 +192,32 @@ async function backfillFreePlanKeys(): Promise<void> {
     const missing = LEGACY_FREE[audience].filter((entry) => !present.has(entry.feature))
     if (missing.length === 0) continue
 
-    await Plan.updateOne({ _id: plan._id }, { $push: { entitlements: { $each: missing } } })
-    console.log('[billing] gave the free plan its new keys', {
-      audience,
-      added: missing.map((entry) => `${entry.feature}=${entry.limit}`),
-    })
+    /*
+      One update per key, and each one re-asks the question it was given an
+      answer to a moment ago.
+
+      Reading the plan and then pushing everything missing is a race two app
+      instances lose together: on a rolling deploy both read the plan before
+      either writes, both find the key absent, and both push it. Nothing
+      alerts -- `allowanceOf` uses `.find()`, so enforcement still looks
+      right -- but `parseEntitlements` refuses a repeated key, so the free
+      plan can no longer be saved from the panel, and a free plan cannot be
+      archived either. Recovery would be a hand edit in the database.
+
+      The `$ne` filter makes the write itself decide. Whichever instance
+      arrives second matches nothing and changes nothing, which is what the
+      create path ten lines up achieves with a unique index.
+    */
+    const added: string[] = []
+    for (const entry of missing) {
+      const result = await Plan.updateOne(
+        { _id: plan._id, 'entitlements.feature': { $ne: entry.feature } },
+        { $push: { entitlements: entry } },
+      )
+      if (result.modifiedCount) added.push(`${entry.feature}=${entry.limit}`)
+    }
+
+    if (added.length) console.log('[billing] gave the free plan its new keys', { audience, added })
   }
 }
 

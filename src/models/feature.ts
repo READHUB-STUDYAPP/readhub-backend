@@ -57,6 +57,29 @@ export const FEATURE_KIND: Record<FeatureKey, 'amount' | 'switch'> = {
   'insights.advancedStatistics': 'switch',
 }
 
+/**
+ * Which kind of plan carries each key.
+ *
+ * Not decoration: enforcement decides the audience from the SUBJECT it is
+ * weighing. `communities.unlimitedGroups` is checked against a community, so
+ * only a community plan can lift it; `communities.create` is checked against
+ * the person, so only a reader plan can -- despite both being named
+ * `communities.*`, which is exactly how the two get confused.
+ *
+ * Without this, a guard asking "is there a plan on sale with this key?" could
+ * be satisfied by a plan nobody affected can buy, and a guard asking "what
+ * does a free account get?" could read the wrong free plan entirely.
+ */
+export const FEATURE_AUDIENCE: Record<FeatureKey, 'reader' | 'community'> = {
+  'buddies.extraActivePairs': 'reader',
+  'buddies.advancedFilters': 'reader',
+  'communities.create': 'reader',
+  'communities.unlimitedGroups': 'community',
+  'communities.customCover': 'community',
+  'reader.offlineDownloads': 'reader',
+  'insights.advancedStatistics': 'reader',
+}
+
 /** The unit shown beside an amount in the admin screen. */
 export const FEATURE_UNIT: Partial<Record<FeatureKey, string>> = {
   'buddies.extraActivePairs': 'buddies at once',

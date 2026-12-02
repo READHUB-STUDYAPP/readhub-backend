@@ -2,6 +2,7 @@ import type { Request, Response } from 'express'
 import { Types } from 'mongoose'
 
 import FeatureSetting, {
+  FEATURE_AUDIENCE,
   FEATURE_KEYS,
   FEATURE_KIND,
   FEATURE_LABELS,
@@ -445,12 +446,26 @@ export const adminSetFeatureGate = async (req: Request, res: Response) => {
       below need them and because an audit entry is written from the same
       answer afterwards.
     */
+    /*
+      Of the right audience, which is the half this used to miss.
+
+      Enforcement picks the plan from the SUBJECT it weighs: `communities.create`
+      is checked against the person and can only be lifted by a reader plan,
+      while `communities.unlimitedGroups` is checked against the community and
+      can only be lifted by a community one. Both are named `communities.*`,
+      and nothing stops an administrator putting either key on either kind of
+      plan. So "some non-free plan sells this" could be satisfied by a plan
+      that nobody affected is able to buy, and the guard below would then
+      measure the wrong free tier as well. `FEATURE_AUDIENCE` is the one
+      answer both halves now use.
+    */
     const sellers = await Plan.find({
       active: true,
       // `$ne: 'free'` rather than `'paid'`, so a plan the backfill has not
       // reached yet still counts. Refusing to gate because a field is
       // missing would be a data migration deciding product policy.
       kind: { $ne: 'free' },
+      audience: FEATURE_AUDIENCE[key],
       'entitlements.feature': key,
       flwPlanId: { $exists: true },
     })
@@ -460,8 +475,7 @@ export const adminSetFeatureGate = async (req: Request, res: Response) => {
     if (gated) {
       if (sellers.length === 0) {
         return res.status(409).json({
-          message:
-            'No plan on sale includes this feature. Gating it now would take it away with no way to buy it back.',
+          message: `No ${FEATURE_AUDIENCE[key]} plan on sale includes this feature. Gating it now would take it away with no way to buy it back.`,
         })
       }
 
@@ -485,10 +499,17 @@ export const adminSetFeatureGate = async (req: Request, res: Response) => {
         out.
       */
       if (FEATURE_KIND[key] === 'amount') {
-        const audiences = [...new Set(sellers.map((plan) => plan.audience))]
+        /*
+          The free plan the enforcement will actually read, not the free plans
+          belonging to whatever audiences happen to be selling it. Derived
+          from the key rather than from the sellers for the reason above --
+          and because taking it from the sellers meant a plan with no
+          `audience` recorded put `undefined` into the query, matched no free
+          plan at all, and let the gate through with the question unasked.
+        */
         const unanswered = await Plan.find({
           kind: 'free',
-          audience: { $in: audiences },
+          audience: FEATURE_AUDIENCE[key],
           'entitlements.feature': { $ne: key },
         })
           .select('name')

@@ -113,13 +113,26 @@ export const createCommunity = async (req: Request, res: Response) => {
     }
 
     /*
-      How many communities this person already runs.
+      How many communities this person already started.
 
-      Counted as owned memberships rather than `createdBy`, because ownership
-      can be handed over: somebody who founded a community and gave it away is
-      no longer running it, and should not be charged for it for ever. The
-      same reading means an owner cannot escape their own ceiling by handing a
-      community to a second account and taking it back.
+      `createdBy`, which nobody can write but the create that set it. The
+      first version counted owner memberships instead, reasoning that
+      ownership can be handed over and a founder who gave a community away
+      should not pay for it for ever. True, and beside the point: `role` is
+      not a field the ceiling's subject controls alone.
+
+      `setMemberRole` has no guard against demoting yourself and none against
+      leaving a community ownerless, so the paywall cost exactly one request
+      to walk around -- create, demote yourself to admin (which keeps every
+      permission that matters), create again, for ever. And it ran the other
+      way too: any owner could promote any member to owner and spend that
+      person's allowance for them, so a reader could be refused their first
+      community because of something somebody else did.
+
+      The cost of `createdBy` is the case that argued for the other one: a
+      genuine hand-over still counts against the founder. That is a real but
+      quiet unfairness, and it is the right one to accept over a ceiling that
+      a third party can raise or lower at will.
 
       Weighed against the PERSON, not a community -- there is no community yet
       to weigh anything against, and a plan that lifts this is one a reader
@@ -129,8 +142,13 @@ export const createCommunity = async (req: Request, res: Response) => {
       key: `ceilingFor` answers `null` while the gate is off, `atCapacity`
       reads `null` as no ceiling, and this block does nothing at all. Joining
       somebody else's community is never counted and never refused.
+
+      Counted then created, with nothing between: two simultaneous requests
+      can both read the same count and both succeed. The alternative is
+      deleting a community somebody just made, on the strength of a race, and
+      that trade is not worth a bounded overshoot.
     */
-    const owned = await CommunityMember.countDocuments({ user: req.user.id, role: 'owner' })
+    const owned = await Community.countDocuments({ createdBy: req.user.id })
     const ceiling = await ceilingFor(
       { subjectType: 'user', subject: req.user.id },
       'communities.create',
@@ -139,9 +157,17 @@ export const createCommunity = async (req: Request, res: Response) => {
       return refusePayment(
         res,
         'communities.create',
-        ceiling === 1
-          ? 'You already run a community. A plan lets you run more than one at a time -- or you can keep this one and join as many others as you like.'
-          : `You already run ${owned} communities, which is as many as your plan allows at once. A plan with more room lets you start another.`,
+        /*
+          Zero is reachable, and the guard on the gating screen explicitly
+          invites it. "You already run 0 communities, which is as many as your
+          plan allows" is what the counting sentence says in that case, which
+          is nonsense dressed as arithmetic.
+        */
+        ceiling === 0
+          ? 'Starting a community is part of a paid plan. Joining other people’s is always free.'
+          : ceiling === 1
+            ? 'You already started a community. A plan lets you run more than one at a time -- or you can keep this one and join as many others as you like.'
+            : `You have started ${owned} communities, which is as many as your plan allows at once. A plan with more room lets you start another.`,
         ceiling,
       )
     }
