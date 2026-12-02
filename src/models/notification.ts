@@ -64,6 +64,8 @@ export type NotificationType =
   // books and authors
   | 'BOOK_RECOMMENDATION'
   | 'AUTHOR_UPDATE'
+  | 'AUTHOR_VERIFIED'
+  | 'AUTHOR_VERIFICATION_REJECTED'
   // system
   | 'SYSTEM_ALERT'
   // billing -- receipts and anything that changes what somebody is charged

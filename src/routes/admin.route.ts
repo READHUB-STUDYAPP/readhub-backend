@@ -14,6 +14,11 @@ import {
   adminUpdatePlan,
 } from '../controllers/billingAdmin.controller.js'
 import {
+  adminListKyc,
+  adminViewKycDocument,
+  adminDecideKyc,
+} from '../controllers/kyc.controller.js'
+import {
   auditFilters,
   auditSummary,
   listAuditLog,
@@ -188,6 +193,30 @@ router.post('/billing/plans/:planId/retry-setup', requireCapability('billing.pla
 router.delete('/billing/plans/:planId', requireCapability('billing.plans'), adminArchivePlan)
 
 router.get('/billing/features', adminListFeatures)
+
+/* ------------------------------------------------- author verification --- */
+
+/*
+  All three need `authors.verify`, the queue included.
+
+  An earlier version left the queue open to any administrator on the reasoning
+  that seeing somebody is waiting is harmless. It is not: a row carries the
+  legal name exactly as it appears on the identity document, which kind of
+  document it is, and the account's email. That is the most sensitive scalar
+  on the record, and handing it to the one role deliberately barred from
+  opening the document made the bar decorative.
+*/
+router.get('/authors/kyc', requireCapability('authors.verify'), adminListKyc)
+router.get(
+  '/authors/kyc/:submissionId/document',
+  requireCapability('authors.verify'),
+  adminViewKycDocument,
+)
+router.post(
+  '/authors/kyc/:submissionId/decision',
+  requireCapability('authors.verify'),
+  adminDecideKyc,
+)
 router.patch('/billing/features/:featureKey', requireCapability('billing.gating'), adminSetFeatureGate)
 
 /* -------------------------------------------------------------- audit log */

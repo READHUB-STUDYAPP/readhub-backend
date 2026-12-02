@@ -2,6 +2,8 @@ import type { Request, Response } from 'express'
 
 import AuthorFollow from '../models/authorFollow.js'
 import AuthorProfile from '../models/authorProfile.js'
+import KycSubmission from '../models/kycSubmission.js'
+import { audit } from '../services/audit.js'
 import Book from '../models/Books.js'
 import BookReview from '../models/bookReview.js'
 import ReadingSession from '../models/readingSession.js'
@@ -414,11 +416,41 @@ export const decideAuthorVerification = async (req: Request, res: Response) => {
     const profile = await AuthorProfile.findById(authorId)
     if (!profile) return res.status(404).json({ message: 'Author not found' })
 
+    /*
+      Verification needs an approved identity submission. Always.
+
+      This handler predates KYC and used to set `verified` on nothing but a
+      pen name and a biography. Left as it was it made the whole feature
+      optional: an administrator who is denied `authors.verify` -- and so
+      cannot open a document or decide on one -- could reach this route
+      instead and verify the same author anyway, leaving no audit entry.
+
+      Rejection stays available: refusing somebody never needed a document.
+    */
+    if (approve) {
+      const approved = await KycSubmission.exists({ author: profile._id, status: 'approved' })
+      if (!approved) {
+        return res.status(409).json({
+          message:
+            'This author has not had an identity submission approved. Review it under author verification.',
+        })
+      }
+    }
+
     profile.status = approve ? 'verified' : 'rejected'
     profile.reviewNote = req.body?.note
     profile.reviewedBy = req.user.id as never
     profile.reviewedAt = new Date()
     await profile.save()
+
+    // Audited like every other privileged decision. This route previously
+    // changed an author's standing and left no trace at all.
+    await audit(req, {
+      category: 'privileged',
+      action: approve ? 'author.kyc.approved' : 'author.kyc.rejected',
+      target: { type: 'author', id: profile._id, label: profile.penName },
+      metadata: { via: 'legacy-verification-route' },
+    })
 
     await notifyMany([profile.user], {
       type: 'SYSTEM_ALERT',

@@ -29,6 +29,7 @@ import { startReconciliation } from './services/billing/reconcile.js'
 import { seedLegacyGates } from './services/billing/seedGates.js'
 import { seedAdminRoles } from './services/seedAdminRoles.js'
 import { migratePlanEntitlements, seedFreePlans } from './services/seedFreePlans.js'
+import { startKycRetention } from './services/kycRetention.js'
 import { emailConfiguration } from './services/email.js'
 
 dotenv.config()
@@ -124,6 +125,9 @@ app.listen(PORT, async () => {
   await seedFreePlans()
   // The net under the webhook: every pending payment is asked about directly.
   startReconciliation()
+  // Identity documents are deleted once they have served their purpose. The
+  // row survives; only the file goes.
+  startKycRetention()
 
   // Say plainly whether mail can be sent. An unconfigured mailer fails
   // silently -- every send returns success:false and most callers never look
