@@ -56,24 +56,36 @@ export const PERMISSION_RANK = {
 
     Starting a reading group is the thing most people join a community to do,
     and putting it behind a moderator meant the ordinary case went through a
-    queue. What keeps a community from drowning in half-started groups is not
-    rank, it is the ceiling on `communities.unlimitedGroups`, enforced in
-    createGroup.
+    queue.
 
-    That ceiling is per *community*, not per member, so this change hands every
-    member the ability to spend a shared allowance. Two things follow from it
-    and are deliberate rather than incidental: the refusal names the real
-    numbers so the next person can see where the allowance went, and creation
-    by a non-admin is written to the audit log so an owner can find out who
-    spent it.
+    What bounds it is NOT the plan ceiling on `communities.unlimitedGroups`.
+    An earlier version of this comment said it was, and that was wrong in the
+    only configuration that matters: features default to ungated, so
+    `ceilingFor` returns null on a fresh deployment and createGroup skips the
+    limit entirely. The real bound is `MAX_MEMBER_GROUPS` -- a structural cap
+    on how many live groups one member may have started in one community --
+    which applies whether or not anybody is being charged for anything.
+
+    The plan ceiling, when an administrator does turn it on, is per
+    *community* rather than per member, so this rank also hands every member
+    the ability to spend a shared allowance. Hence the refusal that names the
+    real numbers, and the audit entry on every creation, so an owner can find
+    out where the allowance went.
   */
   createGroup: RANK.member,
   /*
-    Deleting a group somebody else made stays an admin act. Deleting one you
-    made yourself is a different question and is not answered here -- see
-    `canDeleteGroup`.
+    Removing somebody else's group is a moderation act.
+
+    It sat at RANK.admin while only a moderator could create one. Now that any
+    member can, the rank that can make the mess must be below the rank that
+    can clear it up, or the only people able to tidy up are the handful of
+    admins -- one group at a time. A moderator already removes posts under
+    `moderateDiscussion`; a group somebody abandoned is the same job.
+
+    Deleting a group you made yourself is a different question and is not
+    answered here -- see `canDeleteGroup`.
   */
-  deleteGroup: RANK.admin,
+  deleteGroup: RANK.moderator,
   postAnnouncement: RANK.admin,
   moderateDiscussion: RANK.moderator,
   inviteMembers: RANK.member,
@@ -93,34 +105,34 @@ export function can(role: CommunityRole | undefined, permission: CommunityPermis
 }
 
 /**
- * Whether this role runs the community, rather than merely belongs to it.
- *
- * Exported so callers can tell an ordinary member's action apart from an
- * administrator's without reaching for the rank table. Used to decide what is
- * worth auditing: an admin creating a group in their own community is
- * unremarkable, a member spending the community's last group slot is not.
- */
-export function isAdminRole(role: CommunityRole | undefined): boolean {
-  if (!role) return false
-  return RANK[role] >= RANK.admin
-}
-
-/**
  * Whether this caller may delete a reading group.
  *
- * Two different questions sharing one verb. Deleting a group somebody else
- * made is an administrative act over other people's work and stays at
- * RANK.admin. Deleting one you made yourself is not: now that an ordinary
- * member can start a group, a member who starts the wrong one would otherwise
- * have to find an admin to undo a thirty-second mistake -- and until somebody
- * does, that mistake is also holding one of the community's group slots.
+ * Two different questions sharing one verb.
  *
- * The creator test comes first and does not consult `role` at all, because a
- * group need not belong to a community: there is no role to check for a group
- * a reader made outside one.
+ * Undoing your own false start is not an administrative act. A member who
+ * creates the wrong group should not have to find an admin to undo a
+ * thirty-second mistake, and until somebody does, that mistake is also
+ * holding one of the community's group slots. So `isCreator` passes on its
+ * own -- and without consulting `role`, because a group need not belong to a
+ * community at all and then there is no role to consult.
+ *
+ * But only while the group is still just theirs. Once other readers have
+ * joined, deleting it destroys their positions and puts their conversation
+ * beyond reach, and that is an act over other people's work however it
+ * started -- so it goes back to needing `deleteGroup` in the community.
+ * Without `hasOtherMembers` a rank-0 member could end a fifty-reader group
+ * and six months of its comments with one unconfirmed request.
+ *
+ * `isCreator` means the creator who is *still in the group*; the caller
+ * establishes that, because membership lives on the group document rather
+ * than here.
  */
-export function canDeleteGroup(options: { role?: CommunityRole; isCreator: boolean }): boolean {
-  if (options.isCreator) return true
+export function canDeleteGroup(options: {
+  role?: CommunityRole
+  isCreator: boolean
+  hasOtherMembers: boolean
+}): boolean {
+  if (options.isCreator && !options.hasOtherMembers) return true
   return can(options.role, 'deleteGroup')
 }
 

@@ -13,11 +13,14 @@ import { lockedGroupsAcross } from '../services/billing/lockout.js'
 import CommunityMember, {
   can,
   canDeleteGroup,
-  isAdminRole,
   type CommunityRole,
 } from '../models/communityMember.js'
 import GroupMessage from '../models/groupMessage.js'
-import ReadingGroup, { MAX_BOOKS, MAX_MEMBERS } from '../models/readingGroup.js'
+import ReadingGroup, {
+  MAX_BOOKS,
+  MAX_MEMBERS,
+  MAX_MEMBER_GROUPS,
+} from '../models/readingGroup.js'
 import User from '../models/User.js'
 import { audit } from '../services/audit.js'
 import { recordActivity } from './community.controller.js'
@@ -96,8 +99,13 @@ function membershipOf<T extends { members: MemberLike[] }>(
  * create one and change their mind.
  *
  * Guarded on `groupCount > 0` rather than trusting the schema's `min`, which
- * mongoose does not run on an update -- a double delete would otherwise leave
- * a negative count that reads as free capacity.
+ * mongoose does not run on an update -- an underflow would otherwise leave a
+ * negative count that reads as free capacity.
+ *
+ * That guard stops the count going negative and nothing else. Calling this
+ * twice for one deleted group is still wrong and is prevented where it can
+ * be: by `destroyGroup`, which only calls it for the request that actually
+ * removed the group.
  */
 async function releaseGroupSlot(communityId?: string): Promise<void> {
   if (!communityId) return
@@ -108,47 +116,90 @@ async function releaseGroupSlot(communityId?: string): Promise<void> {
 }
 
 /**
- * Removes a group and everything that only made sense inside it.
+ * Removes a group and the records that only ever made sense inside it.
  *
  * Shared by the two ways a group ends -- its last owner leaving, and an
- * explicit delete -- because they must clean up identically. The comments go
- * too: a conversation with no group to belong to is unreachable, and leaving
- * it behind would mean the collection grows for ever with rows nothing can
- * read.
+ * explicit delete -- because they must clean up identically. Returns whether
+ * this call was the one that removed it.
+ *
+ * The group row goes first, alone, and everything after it is conditional on
+ * the count that delete returns. Two requests to end the same group can race
+ * (a double click, a client retry, two tabs): both read the group before
+ * either commits, so both pass their checks, but only one `deleteOne`
+ * matches. Without that receipt both would release a slot for one deleted
+ * group, and since nothing ever recounts `groupCount`, the community would
+ * keep the manufactured capacity for ever -- repeatable at will, which is
+ * free groups above whatever ceiling it is on.
+ *
+ * The slot is released before the rest of the tidying, so a transient failure
+ * on a large delete cannot leave a community paying for a group that no
+ * longer exists.
+ *
+ * Comments are deliberately NOT removed. `groupMessage.ts` is explicit that a
+ * message outlives the people in it -- that is why the author's name is
+ * snapshotted and why withdrawal is a soft delete -- and one person ending a
+ * group is not a reason to destroy irreversibly what fifty others wrote.
+ * Nothing can read them once the group is gone; reclaiming the rows is a
+ * retention sweep's business, not something that happens inside somebody's
+ * DELETE.
  */
-async function destroyGroup(groupId: string, communityId?: string): Promise<void> {
-  await Promise.all([
-    ReadingGroup.deleteOne({ _id: groupId }),
-    GroupProgress.deleteMany({ group: groupId }),
-    GroupMessage.deleteMany({ group: groupId }),
-  ])
+async function destroyGroup(groupId: string, communityId?: string): Promise<boolean> {
+  const { deletedCount } = await ReadingGroup.deleteOne({ _id: groupId })
+  if (!deletedCount) return false
+
   await releaseGroupSlot(communityId)
+
+  try {
+    await GroupProgress.deleteMany({ group: groupId })
+  } catch (error) {
+    // The group is gone and the slot is back. Orphaned positions are
+    // unreachable and harmless, whereas failing here would return a 500 for a
+    // destruction that already succeeded, lose the audit entry for it, and
+    // send the caller into a retry that can only 404.
+    console.error('[groups] could not clear positions for a deleted group', { groupId, error })
+  }
+
+  return true
 }
 
 /**
  * Writes down that a group was destroyed, and by whom.
  *
  * Every deletion, not only a member's. The brief was to account for what
- * non-admins do, but the entry that somebody actually goes looking for is the
- * one explaining why a group they were reading in is not there any more, and
- * at that point it matters just as much whether an admin removed it. It is one
- * small insert on a rare action, and `actorRole` keeps the two apart for
- * anyone filtering.
+ * non-admins do, but the entry somebody actually goes looking for is the one
+ * explaining why a group they were reading in is not there any more, and at
+ * that point it matters just as much whether an admin removed it.
  */
 async function recordGroupDeletion(
   req: Request,
-  group: { id: string; name: string; community?: string },
+  group: { id: string; name: string; community?: string; messages?: number },
   reason: 'left' | 'deleted',
-  actorRole?: CommunityRole,
+  communityRole?: CommunityRole,
 ): Promise<void> {
   await audit(req, {
     category: 'privileged',
     action: 'group.deleted',
     target: { type: 'group', id: group.id, label: group.name },
-    actorRole,
     metadata: {
       reason,
+      /*
+        The community role goes in the metadata, not in `actorRole`.
+
+        `audit()` fills `actorRole` from the platform role when it is not
+        given, and the `left` path has no community role to give -- so passing
+        one here would store "admin" meaning community admin on one row and
+        platform admin on the next, in the same column, with nothing to tell
+        them apart.
+      */
+      ...(communityRole ? { communityRole } : {}),
       ...(group.community ? { community: group.community } : {}),
+      /*
+        How much writing the group took with it. The messages themselves are
+        kept (see `destroyGroup`), so this is the number that tells whoever
+        asks "the thread is gone, what happened to it" how much there is and
+        whether it is worth recovering.
+      */
+      ...(group.messages === undefined ? {} : { messagesOrphaned: group.messages }),
     },
   })
 }
@@ -163,6 +214,37 @@ async function communityRoleOf(
     .select('role')
     .lean()
   return membership?.role
+}
+
+/**
+ * Why a group could not be started, in terms the person reading it can act on.
+ *
+ * Names the real numbers, because the allowance belongs to the community
+ * rather than the caller: whoever hits the wall is usually not the person who
+ * spent it, and "you have reached your limit" leaves them with nothing.
+ *
+ * It no longer tells them to delete a group. A member may only delete one
+ * they started themselves and nobody else has joined, so "delete one that is
+ * finished" was advice that ends in a 403 for exactly the person most likely
+ * to read it; naming who can do it is the difference between a dead end and a
+ * next step.
+ *
+ * And it says how many would have to go, not "one". After a downgrade -- a
+ * plan dropping from twelve groups to three -- removing one leaves eleven and
+ * refuses again, so "delete one" was not merely unhelpful there, it was
+ * false.
+ */
+function groupCeilingRefusal(ceiling: number, have: number): string {
+  const mustGo = have - ceiling + 1
+  const removal =
+    mustGo === 1
+      ? 'One would have to be removed before another can start'
+      : `${mustGo} would have to be removed before another can start`
+
+  return (
+    `This community allows ${ceiling} reading group${ceiling === 1 ? '' : 's'} and already has ${have}. ` +
+    `${removal}, which a community moderator or admin can do -- or upgrade the community.`
+  )
 }
 
 export const createGroup = async (req: Request, res: Response) => {
@@ -212,6 +294,35 @@ export const createGroup = async (req: Request, res: Response) => {
       }
 
       /*
+        The bound that is actually in force.
+
+        The plan ceiling below is not: features ship ungated, so `ceilingFor`
+        returns null on any deployment where nobody has turned the gate on,
+        and the whole block is skipped. On its own that left one ordinary
+        member and the 300-a-minute general rate limiter between a community
+        and thousands of groups in its list and its activity feed -- with
+        nobody below admin able to clear them up.
+
+        So the cap is structural: per member, per community, counted over
+        groups that still exist, and no payment lifts it. It applies to the
+        rank this feature was opened to and not above it -- a moderator or
+        admin running the community is not the risk this is about, and
+        capping them would take away something they already had.
+      */
+      if (membership.role === 'member') {
+        const started = await ReadingGroup.countDocuments({
+          community: communityId,
+          createdBy: userId,
+        })
+
+        if (started >= MAX_MEMBER_GROUPS) {
+          return res.status(409).json({
+            message: `You have started ${started} reading groups in this community. Finish or delete one before starting another.`,
+          })
+        }
+      }
+
+      /*
         The free ceiling on groups, if an administrator has turned it on.
 
         Checked against the denormalised count on the community rather than a
@@ -243,18 +354,7 @@ export const createGroup = async (req: Request, res: Response) => {
             'communities.unlimitedGroups',
             ceiling === 0
               ? 'Reading groups are part of a paid plan. Upgrade this community to start one.'
-              : /*
-                   The numbers, spelled out.
-
-                   Any member can create a group now, and the allowance is the
-                   community's rather than theirs -- so whoever hits this wall
-                   is usually not the person who used the slots up, and quite
-                   possibly the owner. "You have reached your limit" leaves
-                   them with nothing to act on; naming the ceiling and the
-                   count tells them whether to go and delete something or to
-                   go and upgrade.
-                */
-                `This community allows ${ceiling} reading group${ceiling === 1 ? '' : 's'} and already has ${have}. Delete one that is finished, or upgrade the community.`,
+              : groupCeilingRefusal(ceiling, have),
             ceiling,
           )
         }
@@ -295,37 +395,41 @@ export const createGroup = async (req: Request, res: Response) => {
           })
 
           /*
-            Audited only when an ordinary member did it.
+            Every creation in a community, and kept for good.
 
-            The group slot belongs to the community, so a member creating a
-            group spends something that is not theirs, and the owner who
-            later cannot create their own is owed an answer to "who used
-            these up". An admin creating a group in a community they run
-            raises no such question, and auditing it would bury the entries
-            that do under the ones that do not -- the activity feed above
-            already covers the ordinary case for everyone.
+            Both halves of that were the other way round and both were wrong.
+            It skipped admins, which meant that once the activity row and an
+            `activity` audit entry had aged out at ninety days there was no
+            record of any group creation at all, only `createdBy` on whatever
+            still existed. And the group slot it spends is held indefinitely,
+            so "who used these up" is asked long after ninety days -- an
+            answer that expires while the condition it explains is still in
+            force is not an answer.
+
+            `privileged` is the category for that retention, and the volume
+            justifies it: a community makes a handful of groups, not a feed.
           */
-          if (!isAdminRole(membershipRole)) {
-            await audit(req, {
-              category: 'activity',
-              action: 'group.created',
-              target: { type: 'group', id: group._id, label: group.name },
-              actorName: actor?.username,
-              actorRole: membershipRole,
-              metadata: {
-                community,
-                /*
-                  What the allowance looked like at the moment it was spent,
-                  which is the part that cannot be reconstructed afterwards.
-                  Omitted entirely while the feature is ungated: there is no
-                  allowance then, and a recorded zero would read as one.
-                */
-                ...(groupCeiling === null
-                  ? {}
-                  : { ceiling: groupCeiling, countBefore: groupsBefore }),
-              },
-            })
-          }
+          await audit(req, {
+            category: 'privileged',
+            action: 'group.created',
+            target: { type: 'group', id: group._id, label: group.name },
+            actorName: actor?.username,
+            metadata: {
+              community,
+              // In the metadata rather than `actorRole`, which audit() fills
+              // from the platform role -- see recordGroupDeletion.
+              ...(membershipRole ? { communityRole: membershipRole } : {}),
+              /*
+                What the allowance looked like at the moment it was spent,
+                which is the part that cannot be reconstructed afterwards.
+                Omitted entirely while the feature is ungated: there is no
+                allowance then, and a recorded zero would read as one.
+              */
+              ...(groupCeiling === null
+                ? {}
+                : { ceiling: groupCeiling, countBefore: groupsBefore }),
+            },
+          })
         }
 
         return res.status(201).json({ group })
@@ -487,7 +591,11 @@ export const joinGroup = async (req: Request, res: Response) => {
   }
 }
 
-/** Leaves, taking every position in the group with it. */
+/**
+ * Leaves, taking every position in the group with it.
+ *
+ * The group survives unless the person leaving was the last one in it.
+ */
 export const leaveGroup = async (req: Request, res: Response) => {
   try {
     const userId = req.user!.id
@@ -499,23 +607,55 @@ export const leaveGroup = async (req: Request, res: Response) => {
     const membership = membershipOf(group, userId)
     if (!membership) return res.status(404).json({ message: 'Group not found' })
 
-    // The last owner leaving would strand the group with nobody able to manage
-    // it, so the group goes with them.
     const owners = group.members.filter((member) => member.role === 'owner')
-    if (membership.role === 'owner' && owners.length === 1) {
+    const remaining = group.members.filter((member) => idOf(member.user) !== String(userId))
+
+    // The last owner leaving an empty group takes it with them: there is
+    // nobody to read it and nobody to manage it.
+    if (membership.role === 'owner' && owners.length === 1 && remaining.length === 0) {
       // Through the shared teardown, so this path releases the community's
       // group slot too. It did not before, and a community that lost groups
       // this way could end up permanently at its ceiling with nothing to show
       // for it.
       const community = group.community ? String(group.community) : undefined
-      await destroyGroup(String(groupId), community)
-      await recordGroupDeletion(req, { id: String(groupId), name: group.name, community }, 'left')
+      const messages = await GroupMessage.countDocuments({ group: groupId })
+
+      // Only the request that actually removed the group writes the entry, so
+      // two concurrent departures cannot record the same deletion twice.
+      if (await destroyGroup(String(groupId), community)) {
+        await recordGroupDeletion(
+          req,
+          { id: String(groupId), name: group.name, community, messages },
+          'left',
+        )
+      }
+
       return res.json({ message: 'Group deleted' })
     }
 
-    group.members = group.members.filter(
-      (member) => idOf(member.user) !== String(userId),
-    ) as typeof group.members
+    /*
+      The last owner leaving a group other people are still in hands it over
+      instead of ending it.
+
+      It used to destroy the group, which meant one person could take a
+      fifty-reader group and everything written in it with them on their way
+      out -- the same destruction `deleteGroup` refuses them, through a door
+      marked "leave". Nobody else consented to that, and the problem it was
+      solving was only that the group would be left with nobody able to manage
+      it. Promoting somebody solves that without the collateral.
+
+      The longest-standing remaining member: the arbitrary choice that is
+      hardest to game, since the alternative -- whoever joined last -- can be
+      arranged by the person leaving.
+    */
+    if (membership.role === 'owner' && owners.length === 1 && remaining.length > 0) {
+      const successor = remaining.reduce((oldest, member) =>
+        member.joinedAt.getTime() < oldest.joinedAt.getTime() ? member : oldest,
+      )
+      successor.role = 'owner'
+    }
+
+    group.members = remaining as typeof group.members
     await group.save()
 
     // Nothing of theirs is left behind in a group they have left.
@@ -530,14 +670,18 @@ export const leaveGroup = async (req: Request, res: Response) => {
 /**
  * Deletes a group outright.
  *
- * Two callers, with different standing. The reader who created the group may
- * always delete it -- see `canDeleteGroup` for why that is not a rank
- * question. Anyone else needs `deleteGroup` in the community above it, which
- * is RANK.admin, so one member cannot remove another member's group.
+ * Two callers, with different standing. The reader who started the group may
+ * end it while it is still only theirs -- an undo, not an administrative act,
+ * and see `canDeleteGroup` for why that is not a rank question. Once other
+ * readers have joined, it takes `deleteGroup` in the community above it,
+ * which is RANK.moderator: removing a group people are in destroys their
+ * positions and puts their conversation beyond reach, and one member does not
+ * get to do that to fifty others.
  *
- * Deliberately not open to a group `owner` who did not create the group: a
- * second owner was promoted to help run it, not to be able to end it. The
- * original creator and a community admin can both still do that.
+ * Deliberately not open to a group `owner` who did not start the group: a
+ * second owner was promoted to help run it, not to be able to end it. For the
+ * same reason it is not open to a creator who has left -- somebody who handed
+ * the group on has less standing than the people still in it, not more.
  *
  * Nothing here is driven by billing. A group at or over a lapsed community's
  * ceiling is locked, never deleted; this endpoint only ever runs because a
@@ -548,12 +692,37 @@ export const deleteGroup = async (req: Request, res: Response) => {
     const userId = req.user!.id
     const { groupId } = req.params
 
+    // Checked before the lookup: a malformed id throws a CastError inside
+    // findById, which this handler would otherwise report as a 500 for what
+    // is plainly a request for something that cannot exist.
+    if (!Types.ObjectId.isValid(String(groupId))) {
+      return res.status(404).json({ message: 'Group not found' })
+    }
+
     const group = await ReadingGroup.findById(groupId)
     if (!group) return res.status(404).json({ message: 'Group not found' })
 
-    const isCreator = String(group.createdBy) === String(userId)
     const community = group.community ? String(group.community) : undefined
     const communityRole = await communityRoleOf(community, userId)
+    const membership = membershipOf(group, userId)
+
+    /*
+      The creator, and still in the group.
+
+      `idOf` rather than `String()`: `createdBy` is a bare id on this read, but
+      one added `.populate('createdBy')` anywhere would make `String()` return
+      "[object Object]" and quietly lock every creator out of their own group.
+      That is the whole reason `idOf` exists.
+
+      Requiring current membership closes a gap that behaved differently for
+      no good reason: a creator who had handed the group over and left could
+      still delete it if the group sat in a community they remained in, while
+      the same person with the same standing over a standalone group got a
+      404. The question is identical; the answer should not depend on an
+      unrelated attribute.
+    */
+    const isCreator = Boolean(membership) && idOf(group.createdBy) === String(userId)
+    const hasOtherMembers = group.members.length > 1
 
     /*
       Not in the group and not in the community above it means this caller
@@ -565,25 +734,43 @@ export const deleteGroup = async (req: Request, res: Response) => {
       nothing new -- and an admin who never joined a group still has to be
       able to remove it.
     */
-    if (!membershipOf(group, userId) && !communityRole) {
+    if (!membership && !communityRole) {
       return res.status(404).json({ message: 'Group not found' })
     }
 
-    if (!canDeleteGroup({ role: communityRole, isCreator })) {
+    if (!canDeleteGroup({ role: communityRole, isCreator, hasOtherMembers })) {
+      // The creator of a group other readers have joined is told something
+      // different, because the refusal is about those readers and there is
+      // another door: leaving, which ends the group only if nobody is left to
+      // run it.
+      if (isCreator && hasOtherMembers) {
+        return res.status(403).json({
+          message:
+            'Other readers have joined this group, so removing it is a community moderator or admin call. You can leave it instead.',
+        })
+      }
+
       return res.status(403).json({
-        message: 'Only the reader who created this group, or a community admin, can delete it',
+        message:
+          'Only the reader who started this group, or a community moderator or admin, can delete it',
       })
     }
 
     const name = group.name
+    const messages = await GroupMessage.countDocuments({ group: groupId })
 
-    await destroyGroup(String(groupId), community)
-    await recordGroupDeletion(
-      req,
-      { id: String(groupId), name, community },
-      'deleted',
-      communityRole,
-    )
+    // A concurrent delete may have got there first. The group is gone either
+    // way, which is what this caller asked for, so the response is the same --
+    // but only the request that removed it releases the slot and writes the
+    // entry.
+    if (await destroyGroup(String(groupId), community)) {
+      await recordGroupDeletion(
+        req,
+        { id: String(groupId), name, community, messages },
+        'deleted',
+        communityRole,
+      )
+    }
 
     return res.json({ message: 'Group deleted' })
   } catch (error) {

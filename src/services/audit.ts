@@ -269,14 +269,20 @@ export const AUDIT_ACTIONS: { action: string; category: AuditCategory; label: st
   /*
     `privileged`, not `activity`, and the difference is the TTL.
 
-    Deleting a reading group destroys the conversation and the schedule that
-    went with it, and the question it raises -- "the group we were reading in
-    is gone, who did that?" -- is asked long after an activity row would have
-    expired. The matching `group.created` entry is `activity` because a group
-    that still exists is its own record of having been created; only its
-    deletion needs a record that outlives it.
+    Deleting a reading group ends the conversation and the schedule that went
+    with it, and the question it raises -- "the group we were reading in is
+    gone, who did that?" -- is asked long after an activity row would have
+    expired.
+
+    `group.created` sits here for the same reason rather than among the
+    activity rows below. The group slot it spends is held for as long as the
+    group exists, so "who used these up" is asked well outside a ninety-day
+    window -- and an answer that expires while the condition it explains is
+    still in force is not an answer. The sociable half of the event is in the
+    community feed; this is the half somebody audits.
   */
   { action: 'group.deleted', category: 'privileged', label: 'Reading group deleted' },
+  { action: 'group.created', category: 'privileged', label: 'Reading group created' },
   { action: 'community.rules.updated', category: 'privileged', label: 'Community rules updated' },
   { action: 'author.kyc.submitted', category: 'privileged', label: 'Author identity submitted' },
   { action: 'author.kyc.approved', category: 'privileged', label: 'Author identity approved' },
@@ -317,6 +323,5 @@ export const AUDIT_ACTIONS: { action: string; category: AuditCategory; label: st
   { action: 'book.added', category: 'activity', label: 'Book added' },
   { action: 'book.completed', category: 'activity', label: 'Book completed' },
   { action: 'community.joined', category: 'activity', label: 'Community joined' },
-  { action: 'group.created', category: 'activity', label: 'Reading group created' },
   { action: 'buddy.accepted', category: 'activity', label: 'Buddy accepted' },
 ]
