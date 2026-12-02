@@ -57,6 +57,22 @@ export async function ceilingFor(
 }
 
 /**
+ * Whether a count has reached a ceiling that may be `null`.
+ *
+ * Lives here, beside `ceilingFor`, because it exists only to stop a call site
+ * writing `count >= limit` itself. With `limit` nullable that comparison is a
+ * live trap: `5 >= null` coerces to `5 >= 0` and quietly refuses everybody on
+ * an *unlimited* plan -- a paying customer locked out by the very field that
+ * was supposed to free them. It was written for Reading Buddy and kept in
+ * that feature's module, where the next caller to need a ceiling did not find
+ * it; the second caller is why it moved.
+ */
+export function atCapacity(count: number, limit: number | null): boolean {
+  if (limit === null) return false
+  return count >= limit
+}
+
+/**
  * The refusal, in one shape.
  *
  * 402 rather than 403. The caller is not forbidden -- they are a payment away,

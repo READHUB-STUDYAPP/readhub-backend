@@ -2,10 +2,7 @@
 // success:false instead of throwing so the invite endpoint can still surface the
 // accept link when email isn't configured.
 import { sendEmail, type SendResult } from './email.js'
-import { emailLayout } from './emailLayout.js'
-
-const escapeHtml = (value: string): string =>
-  value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+import { emailLayout, escapeHtml } from './emailLayout.js'
 
 export async function sendAdminInvite(
   email: string,

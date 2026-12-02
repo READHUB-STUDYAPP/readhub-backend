@@ -4,6 +4,7 @@ import AuthorFollow from '../models/authorFollow.js'
 import AuthorProfile from '../models/authorProfile.js'
 import KycSubmission from '../models/kycSubmission.js'
 import { audit } from '../services/audit.js'
+import { notifyBookSubmitted } from '../services/notifyReviewers.js'
 import Book, { approvedListingFilter, MAX_PRICE_MINOR } from '../models/Books.js'
 import { currentCommissionBps, splitPrice } from '../models/commissionSetting.js'
 import { isSupportedCurrency } from '../models/money.js'
@@ -406,6 +407,19 @@ export const listBook = async (req: Request, res: Response) => {
     */
     const wasListed = Boolean(book.authorProfile)
     const wasLive = wasListed && (previousStatus === 'approved' || previousStatus === undefined)
+    /*
+      Already in the queue, waiting on the same decision.
+
+      `wasLive` covers a listing that is on sale; this covers one that is not
+      yet. Both mean "an unchanged resubmission should leave it exactly where
+      it is", and only the first half was written -- so an identical
+      resubmission of a PENDING listing fell through to the else-arm below,
+      stamped a new `listingSubmittedAt`, cleared the reviewer fields and sent
+      the row to the back of an oldest-first queue. An author tapping Save
+      twice pushed themselves behind everybody who submitted in between, and a
+      loop could hold the queue open indefinitely.
+    */
+    const wasPending = wasListed && previousStatus === 'pending'
     const asDraft = req.body?.draft === true
 
     book.authorProfile = profile._id
@@ -430,7 +444,7 @@ export const listBook = async (req: Request, res: Response) => {
     if (asDraft) {
       book.listingStatus = 'draft'
       book.listingRejectionReason = undefined
-    } else if (wasLive && !changed) {
+    } else if ((wasLive || wasPending) && !changed) {
       /*
         Left exactly as it was, status included.
 
@@ -468,6 +482,35 @@ export const listBook = async (req: Request, res: Response) => {
           previousStatus: previousStatus ?? 'none',
         },
       })
+
+      /*
+        And tell somebody, because a queue nobody is watching is a stop.
+
+        Deliberately not awaited. The listing is saved and the audit entry is
+        written; whether a mail provider is reachable this second is our
+        problem and must not become a 500 on the author's submission. The
+        notifier swallows everything and logs loudly.
+
+        Inside `if (submitted)` so an author editing a blurb on a live listing
+        -- which does not re-enter the queue -- does not mail everybody about
+        a decision nobody has to make.
+      */
+      /*
+        Once per entry into the queue, not once per edit inside it.
+
+        A listing that was already pending has already been announced -- the
+        reviewers know it is there, and whatever the author changed will be in
+        front of them when they open it. Mailing every administrator again on
+        every edit is how a notice that means "somebody is waiting" becomes a
+        notice that means nothing.
+
+        This is the same reasoning `listingAdmin` already applies to follower
+        notifications with its `listing:<id>` dedupe key; the mail path simply
+        did not have it.
+      */
+      if (!wasPending) {
+        notifyBookSubmitted({ title: book.title, penName: profile.penName })
+      }
     }
 
     /*

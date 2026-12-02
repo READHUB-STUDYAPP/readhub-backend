@@ -55,20 +55,6 @@ export type AdminCapability =
    */
   | 'authors.verify'
   /**
-   * Approve or reject a book somebody wants to sell, and withdraw one.
-   *
-   * Not `moderation.act`: that decides whether something stays up after a
-   * reader complained about it. This decides whether a book goes on sale at
-   * all, before anyone has seen it -- a commerce judgement about price,
-   * description and whether the file is the book it claims to be.
-   *
-   * Not `authors.verify` either: that one exists to keep identity documents
-   * away from the roles that should not see them, and a book listing contains
-   * nothing of the kind. Tying the two together would force anyone reviewing
-   * listings to be trusted with passports.
-   */
-  | 'books.review'
-  /**
    * Read and change the commission ReadHub takes from a book sale.
    *
    * Its own capability because it is the only setting here that changes what
@@ -99,7 +85,6 @@ const GRANTS: Record<AdminRole, AdminCapability[]> = {
     'admins.manage',
     'moderation.act',
     'authors.verify',
-    'books.review',
     'commission.manage',
   ],
 
@@ -118,21 +103,26 @@ const GRANTS: Record<AdminRole, AdminCapability[]> = {
     'moderation.act',
     'authors.verify',
     /*
-      Both of these are day-to-day product work: the listing queue has to be
-      cleared every morning or authors wait, and a commission rate is a
-      pricing decision a manager already makes for plans. Neither is hard to
-      undo -- a rate change binds nothing already sold, because every sale
-      froze its own rate.
+      A commission rate is a pricing decision a manager already makes for
+      plans, and it is not hard to undo: a change binds nothing already sold,
+      because every sale froze its own rate.
     */
-    'books.review',
     'commission.manage',
   ],
 
   /*
-    Support. Reads, and changes nothing. Enough to answer "did my payment go
-    through?" without being able to alter what happened -- which is also what
-    makes the audit trail worth reading, since a support account cannot have
-    been the one that changed the thing being investigated.
+    Support. Reads nearly everything, and changes one thing.
+
+    This used to say "changes nothing", and that was its best feature: an
+    investigation could rule a support account out of having altered what was
+    being investigated. Book review is no longer behind a capability, so it is
+    no longer true -- support decides a listing like anybody else. Every
+    decision is still recorded against the administrator who made it, so the
+    log still answers who; it no longer answers "not them" for free.
+
+    The two capabilities below are still all it holds. What changed is that
+    this list is no longer the whole answer to "what can support do?", and a
+    reader who assumes it is will be wrong about listings.
   */
   support: ['panel.view', 'audit.read'],
 }
@@ -191,11 +181,11 @@ export function effectiveCapabilities(
 export const ADMIN_ROLE_LABELS: Record<AdminRole, { label: string; description: string }> = {
   support: {
     label: 'Support',
-    description: 'Reads the panel and the audit log. Changes nothing.',
+    description: 'Reads the panel and the audit log. Reviews book listings.',
   },
   manager: {
     label: 'Manager',
-    description: 'Runs plans, gating, moderation and reconciliation.',
+    description: 'Runs plans, gating, moderation, reconciliation and book review.',
   },
   owner: {
     label: 'Owner',
