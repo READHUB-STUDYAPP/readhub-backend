@@ -263,8 +263,16 @@ export const submitKyc = async (req: Request, res: Response) => {
     /*
       Tell the reviewers somebody is waiting.
 
-      After the audit, and not awaited: the audit genuinely gates this action
-      and is allowed to fail it, an email is not and must not. Carries nothing
+      After the audit and not awaited.
+
+      The ordering is not because the audit gates this -- it does not. That
+      call is a plain `audit()`, which swallows its own failure; only
+      `{ strict: true }` rethrows, and the one place in this repo that uses it
+      is opening a document, not filing one. The submission row is its own
+      record here, carrying who, when and which kind of document.
+
+      The ordering is simply that the cheap durable thing goes first and the
+      network call that must never fail a request goes last. Carries nothing
       about who submitted or what they sent -- see `notifyKycSubmitted`, which
       is contentless on purpose.
     */

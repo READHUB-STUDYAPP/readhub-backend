@@ -5,7 +5,7 @@ import {
   type AdminRole,
 } from '../models/adminRole.js'
 import { sendEmail } from './email.js'
-import { emailLayout } from './emailLayout.js'
+import { emailLayout, escapeHtml } from './emailLayout.js'
 
 /**
  * Telling the people who have to decide something that there is something to
@@ -34,6 +34,15 @@ import { emailLayout } from './emailLayout.js'
  * where to go, and not one word about who they are or what they sent.
  */
 
+/*
+  One address for both queues when it is set, which is worth saying out loud:
+  the identity notice then reaches whoever reads that mailbox, including
+  people deliberately denied `authors.verify`. It carries nothing about the
+  submission -- that is the whole design -- but it does disclose that one
+  exists. An installation that minds should leave the variable blank and let
+  the capability filter choose.
+*/
+
 /** Where the review screens live. The admin app if there is one, else the app. */
 function adminBase(): string {
   const base =
@@ -41,8 +50,19 @@ function adminBase(): string {
   return base.replace(/\/$/, '')
 }
 
-const escapeHtml = (value: string): string =>
-  value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+/**
+ * How much of a book title an email will carry.
+ *
+ * `title` has no `maxlength` on the schema and the body parser allows 100 KB,
+ * so an author can name a book with a hundred kilobytes of text -- and every
+ * administrator would receive that, once per submission. Truncated here
+ * rather than constrained on the model, because tightening the schema would
+ * start refusing saves of titles already in the database.
+ */
+const TITLE_LIMIT = 120
+
+const shorten = (value: string): string =>
+  value.length <= TITLE_LIMIT ? value : `${value.slice(0, TITLE_LIMIT)}…`
 
 /**
  * Who should hear about this.
@@ -70,8 +90,17 @@ async function reviewers(capability: AdminCapability | null): Promise<string[]> 
     few, so an installation that would rather have one address gets to say so
     without a code change.
   */
-  const shared = process.env.ADMIN_REVIEW_INBOX?.trim()
-  if (shared) return [shared]
+  const shared = (process.env.ADMIN_REVIEW_INBOX ?? '')
+    .split(',')
+    .map((address) => address.trim())
+    .filter(Boolean)
+  /*
+    Split on commas, because an operator given one variable called "inbox"
+    will eventually put two addresses in it, and the unsplit version turns
+    that into a single malformed recipient the provider rejects -- losing the
+    notice for both queues and leaving nothing in the log but a count.
+  */
+  if (shared.length > 0) return shared
 
   const admins = await User.find({ role: 'admin' }).select('email adminRole').lean()
 
@@ -107,14 +136,33 @@ async function announce(
     }
 
     const html = emailLayout({ heading, bodyHtml, action })
-    const results = await Promise.all(to.map((address) => sendEmail({ to: address, subject, html })))
 
-    const failed = results.filter((result) => !result.success).length
-    if (failed) {
+    /*
+      One at a time, not a fan-out.
+
+      Resend allows a couple of requests a second on the default account, so
+      dispatching every administrator at once means the first two are
+      notified and the rest come back 429 -- silently, since `sendEmail`
+      swallows the error and returns a flag. A handful of sequential requests
+      costs a moment in a call nobody is waiting on.
+    */
+    const missed: string[] = []
+    for (const address of to) {
+      const result = await sendEmail({ to: address, subject, html })
+      if (!result.success) missed.push(address)
+    }
+
+    if (missed.length > 0) {
+      /*
+        The addresses, not a count. "failed: 2 of 4" tells you something is
+        wrong and gives you no way to find out who was not told, which is the
+        only fact that matters when the whole point is that somebody has to
+        act.
+      */
       console.error('[review] some review notices did not send', {
         subject,
-        failed,
-        of: results.length,
+        missed,
+        of: to.length,
       })
     }
   } catch (error) {
@@ -140,7 +188,7 @@ export function notifyBookSubmitted(input: { title: string; penName?: string }):
     'A book is waiting for review',
     'A book is waiting for review',
     `<p style="margin:0 0 12px">An author has submitted <strong>${escapeHtml(
-      input.title,
+      shorten(input.title),
     )}</strong>${by} for sale on ReadHub.</p>
      <p style="margin:0">Nothing goes on sale until somebody approves it, so the author is waiting on this.</p>`,
     { label: 'Open the review queue', url: `${adminBase()}/admin/books-review` },

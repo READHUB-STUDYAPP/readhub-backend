@@ -111,21 +111,18 @@ const GRANTS: Record<AdminRole, AdminCapability[]> = {
   ],
 
   /*
-    Support. Reads, and changes nothing. Enough to answer "did my payment go
-    through?" without being able to alter what happened -- which is also what
-    makes the audit trail worth reading, since a support account cannot have
-    been the one that changed the thing being investigated.
-  */
-  /*
-    Support. Reads nearly everything and changes almost nothing.
+    Support. Reads nearly everything, and changes one thing.
 
-    It held exactly two capabilities and the comment here used to say
-    "changes nothing", which was its best feature: an investigation could rule
-    a support account out of having altered what was being investigated. Book
-    review is no longer behind a capability, so that is no longer true --
-    support can decide a listing like anybody else. The sentence is corrected
-    rather than quietly left standing, because the next person to reason about
-    this will reason from it.
+    This used to say "changes nothing", and that was its best feature: an
+    investigation could rule a support account out of having altered what was
+    being investigated. Book review is no longer behind a capability, so it is
+    no longer true -- support decides a listing like anybody else. Every
+    decision is still recorded against the administrator who made it, so the
+    log still answers who; it no longer answers "not them" for free.
+
+    The two capabilities below are still all it holds. What changed is that
+    this list is no longer the whole answer to "what can support do?", and a
+    reader who assumes it is will be wrong about listings.
   */
   support: ['panel.view', 'audit.read'],
 }
@@ -184,11 +181,11 @@ export function effectiveCapabilities(
 export const ADMIN_ROLE_LABELS: Record<AdminRole, { label: string; description: string }> = {
   support: {
     label: 'Support',
-    description: 'Reads the panel and the audit log, and reviews book listings.',
+    description: 'Reads the panel and the audit log. Reviews book listings.',
   },
   manager: {
     label: 'Manager',
-    description: 'Runs plans, gating, moderation and reconciliation.',
+    description: 'Runs plans, gating, moderation, reconciliation and book review.',
   },
   owner: {
     label: 'Owner',

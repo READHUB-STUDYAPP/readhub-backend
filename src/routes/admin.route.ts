@@ -257,8 +257,13 @@ router.patch('/billing/features/:featureKey', requireCapability('billing.gating'
   not open them, which is a different question from who may decide a listing,
   and widening one is not a reason to widen the other.
 
-  The rate keeps its own capability: it is the only setting in this file that
-  changes what somebody outside the company is paid.
+  The rate keeps its own capability: changing what somebody outside the
+  company is paid is a different act from reading it. Worth being exact,
+  because the queue response does carry the rate in force and each row's
+  split -- so an administrator without `commission.manage` can now read the
+  current rate here, where before they could only infer it from the audit log
+  (every approval records the `commissionBps` it froze). Reading it was
+  already reachable; setting it still is not.
 */
 router.get('/books/listings', adminListBookListings)
 router.post('/books/listings/:bookId/decision', adminDecideBookListing)

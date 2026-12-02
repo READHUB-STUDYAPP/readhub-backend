@@ -407,6 +407,19 @@ export const listBook = async (req: Request, res: Response) => {
     */
     const wasListed = Boolean(book.authorProfile)
     const wasLive = wasListed && (previousStatus === 'approved' || previousStatus === undefined)
+    /*
+      Already in the queue, waiting on the same decision.
+
+      `wasLive` covers a listing that is on sale; this covers one that is not
+      yet. Both mean "an unchanged resubmission should leave it exactly where
+      it is", and only the first half was written -- so an identical
+      resubmission of a PENDING listing fell through to the else-arm below,
+      stamped a new `listingSubmittedAt`, cleared the reviewer fields and sent
+      the row to the back of an oldest-first queue. An author tapping Save
+      twice pushed themselves behind everybody who submitted in between, and a
+      loop could hold the queue open indefinitely.
+    */
+    const wasPending = wasListed && previousStatus === 'pending'
     const asDraft = req.body?.draft === true
 
     book.authorProfile = profile._id
@@ -431,7 +444,7 @@ export const listBook = async (req: Request, res: Response) => {
     if (asDraft) {
       book.listingStatus = 'draft'
       book.listingRejectionReason = undefined
-    } else if (wasLive && !changed) {
+    } else if ((wasLive || wasPending) && !changed) {
       /*
         Left exactly as it was, status included.
 
@@ -482,7 +495,22 @@ export const listBook = async (req: Request, res: Response) => {
         -- which does not re-enter the queue -- does not mail everybody about
         a decision nobody has to make.
       */
-      notifyBookSubmitted({ title: book.title, penName: profile.penName })
+      /*
+        Once per entry into the queue, not once per edit inside it.
+
+        A listing that was already pending has already been announced -- the
+        reviewers know it is there, and whatever the author changed will be in
+        front of them when they open it. Mailing every administrator again on
+        every edit is how a notice that means "somebody is waiting" becomes a
+        notice that means nothing.
+
+        This is the same reasoning `listingAdmin` already applies to follower
+        notifications with its `listing:<id>` dedupe key; the mail path simply
+        did not have it.
+      */
+      if (!wasPending) {
+        notifyBookSubmitted({ title: book.title, penName: profile.penName })
+      }
     }
 
     /*
