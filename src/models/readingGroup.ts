@@ -67,6 +67,24 @@ export interface IReadingGroup extends Document {
 export const MAX_MEMBERS = 50
 export const MAX_BOOKS = 25
 
+/**
+ * How many live groups one ordinary member may have started in one community.
+ *
+ * Not a plan limit and not something a payment lifts: a structural bound on
+ * what one account can do to a space that belongs to everybody in it.
+ * Starting a group is a member's right now, and the commercial ceiling meant
+ * to hold the total down does not exist until an administrator turns a gate
+ * on -- everything here ships ungated on purpose -- so without this there is
+ * nothing between one member and as many groups a minute as the rate limiter
+ * allows.
+ *
+ * Counted over groups that still exist, so deleting one gives the slot back.
+ * Deliberately generous: the free plan allows three groups for a whole
+ * community, so a member who reaches five is not being stopped from reading
+ * with people, they are being stopped from flooding.
+ */
+export const MAX_MEMBER_GROUPS = 5
+
 const memberSchema = new Schema<IGroupMember>(
   {
     user: { type: Schema.Types.ObjectId, ref: 'User', required: true },

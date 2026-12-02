@@ -122,6 +122,18 @@ export async function refuseLockedGroup(
     // DELETE /:groupId/members/me -- the way out stays open.
     if (req.method === 'DELETE' && req.path.endsWith('/members/me')) return next()
 
+    /*
+      DELETE /:groupId -- so is the way to tidy up.
+
+      Leaving a group you are the last owner of already deletes it, and that
+      path is exempt above, so refusing the explicit delete would only mean
+      the same destruction by a less obvious door. Worse, a community over its
+      ceiling cannot open its locked groups and would not be able to remove
+      them either, which is the definition of a trap. We never delete anything
+      because of a money event; this is a person choosing to.
+    */
+    if (req.method === 'DELETE' && req.path === '/') return next()
+
     const group = await ReadingGroup.findById(groupId).select('community').lean()
     if (!group?.community) return next()
 

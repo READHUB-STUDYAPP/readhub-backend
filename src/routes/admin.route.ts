@@ -19,6 +19,13 @@ import {
   adminDecideKyc,
 } from '../controllers/kyc.controller.js'
 import {
+  adminDecideBookListing,
+  adminDelistBook,
+  adminGetCommission,
+  adminListBookListings,
+  adminSetCommission,
+} from '../controllers/listingAdmin.controller.js'
+import {
   auditFilters,
   auditSummary,
   listAuditLog,
@@ -218,6 +225,31 @@ router.post(
   adminDecideKyc,
 )
 router.patch('/billing/features/:featureKey', requireCapability('billing.gating'), adminSetFeatureGate)
+
+/* ----------------------------------------------------- book listings & rate */
+
+/*
+  `books.review`, not `authors.verify` and not `moderation.act`.
+
+  Reviewing a listing is a commerce judgement -- is this the book it says it
+  is, at a price we are willing to put our name to -- and it carries none of
+  the identity documents `authors.verify` exists to fence off. Support holds
+  neither capability: it can see the panel and the log, and decides nothing.
+
+  The rate sits behind its own capability again, because it is the only
+  setting in this file that changes what somebody outside the company is paid.
+*/
+router.get('/books/listings', requireCapability('books.review'), adminListBookListings)
+router.post(
+  '/books/listings/:bookId/decision',
+  requireCapability('books.review'),
+  adminDecideBookListing,
+)
+/* Withdraws an approved listing. Copies already in readers' libraries stay. */
+router.post('/books/listings/:bookId/delist', requireCapability('books.review'), adminDelistBook)
+
+router.get('/commission', requireCapability('commission.manage'), adminGetCommission)
+router.patch('/commission', requireCapability('commission.manage'), adminSetCommission)
 
 /* -------------------------------------------------------------- audit log */
 

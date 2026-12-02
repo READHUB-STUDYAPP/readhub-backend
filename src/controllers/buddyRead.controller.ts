@@ -1,7 +1,7 @@
 import type { Request, Response } from 'express'
 import { Types } from 'mongoose'
 
-import Book from '../models/Books.js'
+import Book, { freeToAddFilter } from '../models/Books.js'
 import Buddy from '../models/buddy.js'
 import BuddyRead from '../models/buddyRead.js'
 import { announceBuddyProgress, applyBuddyReadProgress } from '../services/sharedProgress.js'
@@ -122,7 +122,10 @@ export const startRead = async (req: Request, res: Response) => {
     */
     const book = await Book.findOne({
       _id: bookId,
-      $or: [{ uploadedBy: req.user.id }, { isPublic: true }],
+      // Their own, or one the pair could each be given a copy of. A book on
+      // sale is neither, and naming it here would start a read whose partner
+      // can never be handed the file.
+      $or: [{ uploadedBy: req.user.id }, freeToAddFilter],
     })
       .select('title pages isPublic sourceBookId uploadedBy')
       .lean()
@@ -338,6 +341,13 @@ export const addReadBookToLibrary = async (req: Request, res: Response) => {
     if (!handed.ok) {
       if (handed.reason === 'not-found') {
         return res.status(404).json({ message: 'That book could not be found' })
+      }
+
+      if (handed.reason === 'for-sale') {
+        return res.status(409).json({
+          message:
+            'This book is for sale, so a copy cannot be handed over. It has to be bought.',
+        })
       }
 
       /*

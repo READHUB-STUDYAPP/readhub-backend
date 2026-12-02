@@ -54,6 +54,29 @@ export type AdminCapability =
    * that a submission exists and cannot look at it.
    */
   | 'authors.verify'
+  /**
+   * Approve or reject a book somebody wants to sell, and withdraw one.
+   *
+   * Not `moderation.act`: that decides whether something stays up after a
+   * reader complained about it. This decides whether a book goes on sale at
+   * all, before anyone has seen it -- a commerce judgement about price,
+   * description and whether the file is the book it claims to be.
+   *
+   * Not `authors.verify` either: that one exists to keep identity documents
+   * away from the roles that should not see them, and a book listing contains
+   * nothing of the kind. Tying the two together would force anyone reviewing
+   * listings to be trusted with passports.
+   */
+  | 'books.review'
+  /**
+   * Read and change the commission ReadHub takes from a book sale.
+   *
+   * Its own capability because it is the only setting here that changes what
+   * a third party -- the author -- is paid. `billing.plans` is about what we
+   * charge our own customers; this is about what we deduct from somebody
+   * else's money, and the two deserve to be grantable apart.
+   */
+  | 'commission.manage'
 
 /**
  * Who may do what.
@@ -76,6 +99,8 @@ const GRANTS: Record<AdminRole, AdminCapability[]> = {
     'admins.manage',
     'moderation.act',
     'authors.verify',
+    'books.review',
+    'commission.manage',
   ],
 
   /*
@@ -92,6 +117,15 @@ const GRANTS: Record<AdminRole, AdminCapability[]> = {
     'audit.read',
     'moderation.act',
     'authors.verify',
+    /*
+      Both of these are day-to-day product work: the listing queue has to be
+      cleared every morning or authors wait, and a commission rate is a
+      pricing decision a manager already makes for plans. Neither is hard to
+      undo -- a rate change binds nothing already sold, because every sale
+      froze its own rate.
+    */
+    'books.review',
+    'commission.manage',
   ],
 
   /*
@@ -113,6 +147,44 @@ export function adminCan(role: AdminRole | undefined | null, capability: AdminCa
 export function capabilitiesOf(role: AdminRole | undefined | null): AdminCapability[] {
   if (!role) return []
   return [...(GRANTS[role] ?? [])]
+}
+
+/**
+ * The role assumed for an administrator whose account has none recorded.
+ *
+ * The accounts that predate roles. Manager is the tier that can run the
+ * product but cannot invite administrators or halt payments, which is the
+ * right thing to assume about somebody whose access was granted before those
+ * powers were separable.
+ */
+export const FALLBACK_ADMIN_ROLE: AdminRole = 'manager'
+
+/**
+ * Capabilities the fallback does NOT confer.
+ *
+ * The fallback exists to grandfather what an account could already do, and it
+ * quietly hands over anything later added to `manager` as well. Adding
+ * `commission.manage` there gave every pre-roles administrator the power to
+ * change what authors are paid -- a thing that did not exist when their access
+ * was granted, so nobody ever decided they should have it. Capabilities listed
+ * here are granted only to a role somebody chose. Nothing is taken away by
+ * that: there was nothing there to take.
+ */
+export const GRANTED_BY_ROLE_ONLY: AdminCapability[] = ['commission.manage']
+
+/**
+ * What an administrator may actually do, given the role recorded on their
+ * account -- or the absence of one.
+ *
+ * The single answer, used by the capability middleware and by the panel's own
+ * `/me`, so a screen never offers a control the server will refuse.
+ */
+export function effectiveCapabilities(
+  recorded: AdminRole | undefined | null,
+): AdminCapability[] {
+  const granted = capabilitiesOf(recorded ?? FALLBACK_ADMIN_ROLE)
+  if (recorded) return granted
+  return granted.filter((capability) => !GRANTED_BY_ROLE_ONLY.includes(capability))
 }
 
 /** For the invite screen, newest-tier-last so the list reads as it escalates. */

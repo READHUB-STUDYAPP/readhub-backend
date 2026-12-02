@@ -6,6 +6,7 @@ import {
   getAuthor,
   getAuthorDashboard,
   getMyAuthorProfile,
+  getPriceSplit,
   listAuthors,
   listBook,
   listPendingAuthors,
@@ -55,6 +56,27 @@ router.post('/me/kyc', submitKyc)
 router.get('/me/kyc', myKycStatus)
 router.get('/me/dashboard', getAuthorDashboard)
 
+/**
+ * @swagger
+ * /api/authors/me/pricing:
+ *   get:
+ *     summary: What a price leaves the author, at the commission rate in force
+ *     tags: [Authors]
+ *     security: [{ bearerAuth: [] }]
+ *     parameters:
+ *       - { in: query, name: priceMinor, required: true, schema: { type: integer, minimum: 0 } }
+ *       - { in: query, name: currency, schema: { type: string, default: NGN } }
+ *     responses:
+ *       200: { description: price, commission and earnings, all in minor units }
+ *       400: { description: Not a whole, non-negative number of minor units }
+ */
+router.get('/me/pricing', getPriceSplit)
+
+/*
+  Submitting a listing no longer publishes it. This puts it in the review
+  queue; an administrator decides it under /api/admin/books/listings, and only
+  an approval makes it visible to readers.
+*/
 router.post('/me/books', listBook)
 router.delete('/me/books/:bookId', unlistBook)
 
