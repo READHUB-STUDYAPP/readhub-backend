@@ -17,6 +17,7 @@ import {
 } from '../config/s3.js'
 import KycUpload, { KYC_UPLOAD_GRACE_HOURS } from '../models/kycUpload.js'
 import { audit } from '../services/audit.js'
+import { notifyKycSubmitted } from '../services/notifyReviewers.js'
 import { notify } from '../services/notification.service.js'
 
 /**
@@ -258,6 +259,16 @@ export const submitKyc = async (req: Request, res: Response) => {
       // people than the document is.
       metadata: { idType, submissionId: String(submission._id) },
     })
+
+    /*
+      Tell the reviewers somebody is waiting.
+
+      After the audit, and not awaited: the audit genuinely gates this action
+      and is allowed to fail it, an email is not and must not. Carries nothing
+      about who submitted or what they sent -- see `notifyKycSubmitted`, which
+      is contentless on purpose.
+    */
+    notifyKycSubmitted()
 
     return res.status(201).json({ status: 'pending' })
   } catch (error) {

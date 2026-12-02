@@ -4,6 +4,7 @@ import AuthorFollow from '../models/authorFollow.js'
 import AuthorProfile from '../models/authorProfile.js'
 import KycSubmission from '../models/kycSubmission.js'
 import { audit } from '../services/audit.js'
+import { notifyBookSubmitted } from '../services/notifyReviewers.js'
 import Book, { approvedListingFilter, MAX_PRICE_MINOR } from '../models/Books.js'
 import { currentCommissionBps, splitPrice } from '../models/commissionSetting.js'
 import { isSupportedCurrency } from '../models/money.js'
@@ -468,6 +469,20 @@ export const listBook = async (req: Request, res: Response) => {
           previousStatus: previousStatus ?? 'none',
         },
       })
+
+      /*
+        And tell somebody, because a queue nobody is watching is a stop.
+
+        Deliberately not awaited. The listing is saved and the audit entry is
+        written; whether a mail provider is reachable this second is our
+        problem and must not become a 500 on the author's submission. The
+        notifier swallows everything and logs loudly.
+
+        Inside `if (submitted)` so an author editing a blurb on a live listing
+        -- which does not re-enter the queue -- does not mail everybody about
+        a decision nobody has to make.
+      */
+      notifyBookSubmitted({ title: book.title, penName: profile.penName })
     }
 
     /*
