@@ -149,7 +149,14 @@ export const beginCheckout = async (req: Request, res: Response) => {
       metadata: { txRef: started.txRef, reused: started.reused, payerType, subject },
     })
 
-    return res.json({ link: started.link, txRef: started.txRef, reused: started.reused })
+    return res.json({
+      link: started.link,
+      txRef: started.txRef,
+      reused: started.reused,
+      // Present only when the open checkout is for a different plan than the
+      // one just asked for. The client needs it to name the right plan.
+      ...(started.forPlanId ? { forPlanId: started.forPlanId } : {}),
+    })
   } catch (error) {
     return serverError(res, 'request failed', error)
   }

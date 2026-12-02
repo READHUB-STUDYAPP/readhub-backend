@@ -30,7 +30,18 @@ import { applyVerifiedTransaction } from './settle.js'
 const INTENT_TTL_MINUTES = 6 * 60
 
 export type StartResult =
-  | { ok: true; link: string; txRef: string; reused: boolean }
+  | {
+      ok: true
+      link: string
+      txRef: string
+      reused: boolean
+      /**
+       * Set only when the open checkout is for a plan other than the one asked
+       * for, so the client can name the right one rather than the one that was
+       * just clicked.
+       */
+      forPlanId?: string
+    }
   | { ok: false; status: number; message: string }
 
 /**
@@ -115,6 +126,59 @@ export async function startCheckout(input: {
     status: 'pending',
     expiresAt: { $gt: new Date() },
   }).sort({ createdAt: -1 })
+
+  /*
+    An attempt in flight for a DIFFERENT plan, which is the same danger.
+
+    The guard above was keyed on the plan, so switching plan skipped it
+    entirely: somebody who opened Monthly, did not pay, and came back for
+    Yearly got a second live Flutterwave session beside the first. Both remain
+    payable for the six hours an intent lives, and if both are paid the damage
+    does not show up where anybody would look -- settlement finds the existing
+    subscription and extends it, so there is one row in our database and two
+    recurring enrollments at the provider. `flwSubscriptionId` holds one id,
+    `linkFlutterwaveSubscription` returns early once it is set, and `cancelFor`
+    can only stop what it can name. The other debits every month with nothing
+    in the product able to stop it.
+
+    So a subject may have exactly one open checkout at a time, and asking for
+    another hands back the one they have. Refusing outright would be worse:
+    somebody who genuinely changed their mind would be stuck for six hours
+    with no way to pay at all. This way the money can always move, and it can
+    only move once.
+
+    Not a `findOneAndUpdate` with an upsert, because there is nothing to
+    write: the only safe answer is the link that already exists.
+  */
+  const otherPlan = existing
+    ? null
+    : await PaymentIntent.findOne({
+        payerType: input.payerType,
+        subject: input.subject,
+        status: 'pending',
+        expiresAt: { $gt: new Date() },
+        checkoutLink: { $exists: true },
+      }).sort({ createdAt: -1 })
+
+  if (otherPlan?.checkoutLink) {
+    console.warn('[billing] a second plan was asked for while a checkout was open', {
+      payerType: input.payerType,
+      subject: input.subject,
+      open: String(otherPlan.plan),
+      asked: String(plan._id),
+    })
+    return {
+      ok: true,
+      link: otherPlan.checkoutLink,
+      txRef: otherPlan.txRef,
+      reused: true,
+      /*
+        Said plainly, because the client's resumed banner otherwise names the
+        plan the person just clicked -- and this link is for the other one.
+      */
+      forPlanId: String(otherPlan.plan),
+    }
+  }
 
   if (existing?.checkoutLink) {
     /*
