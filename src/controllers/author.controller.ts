@@ -4,7 +4,9 @@ import AuthorFollow from '../models/authorFollow.js'
 import AuthorProfile from '../models/authorProfile.js'
 import KycSubmission from '../models/kycSubmission.js'
 import { audit } from '../services/audit.js'
-import Book from '../models/Books.js'
+import Book, { approvedListingFilter } from '../models/Books.js'
+import { currentCommissionBps, splitPrice } from '../models/commissionSetting.js'
+import { isSupportedCurrency } from '../models/money.js'
 import BookReview from '../models/bookReview.js'
 import ReadingSession from '../models/readingSession.js'
 import User from '../models/User.js'
@@ -16,6 +18,11 @@ import { notifyMany } from '../services/notification.service.js'
  * Selling is deliberately absent. Listings carry a price so the data is ready,
  * but nothing here takes money -- payments are their own piece of work with
  * their own review, and a half-built checkout is worse than none.
+ *
+ * A listing is now reviewed before readers see it. The author writes it here;
+ * an administrator decides it in `listingAdmin.controller`. Everything a buyer
+ * could reach filters on `approvedListingFilter`, which is the only place that
+ * answers "may this be seen".
  *
  * The statistics an author sees are aggregates over their own books. No
  * endpoint here returns who read what: the PRD is explicit that an author
@@ -109,7 +116,13 @@ export const getAuthor = async (req: Request, res: Response) => {
     const profile = await AuthorProfile.findOne({ _id: authorId, status: 'verified' }).lean()
     if (!profile) return res.status(404).json({ message: 'Author not found' })
 
-    const books = await Book.find({ authorProfile: profile._id, isPublic: true })
+    // Approved listings only. A book waiting on review, or turned down, is
+    // not on this page -- which is the whole point of there being a review.
+    const books = await Book.find({
+      authorProfile: profile._id,
+      isPublic: true,
+      ...approvedListingFilter,
+    })
       .sort({ listedAt: -1 })
       .select('title coverImageUrl synopsis genre pages priceMinor currency ratingSum ratingCount')
       .lean()
@@ -177,11 +190,72 @@ export const followAuthor = async (req: Request, res: Response) => {
 /* -------------------------------------------------------------- listings */
 
 /**
+ * A price, and what the author would actually keep.
+ *
+ * Computed here and never in the pricing screen. The split is the platform's
+ * side of a deal with the author, so the number they agree to has to be the
+ * number the server produced -- a figure worked out in the client can drift
+ * from it after a release, and the author would be reading a promise nobody
+ * made. It is also the only way that screen learns the current rate at all.
+ */
+export const getPriceSplit = async (req: Request, res: Response) => {
+  try {
+    if (!req.user?.id) return res.status(401).json({ message: 'Unauthorized' })
+
+    const price = readPriceMinor(req.query.priceMinor)
+    if ('error' in price) return res.status(400).json({ message: price.error })
+
+    const currency = param(req.query.currency) || 'NGN'
+    if (!isSupportedCurrency(currency)) {
+      return res.status(400).json({ message: 'That currency is not supported' })
+    }
+
+    const split = splitPrice(price.value, await currentCommissionBps())
+
+    return res.json({ ...split, currency })
+  } catch (error) {
+    return res.status(500).json({ message: errMessage(error) })
+  }
+}
+
+/**
+ * Reads a price out of a request.
+ *
+ * Zero is allowed and is not the same as absent: a free book is a listing an
+ * author meant to make. Everything else is refused rather than coerced --
+ * rounding a price the author did not mean to type is how somebody ends up
+ * selling a book for one kobo and finding out from a reader.
+ */
+function readPriceMinor(input: unknown): { value: number } | { error: string } {
+  if (input === undefined || input === null || input === '') {
+    return { error: 'A price is required. Use 0 for a free book.' }
+  }
+
+  const value = Number(input)
+  if (!Number.isSafeInteger(value)) {
+    return { error: 'A price is a whole number of minor units (kobo), not a decimal' }
+  }
+  if (value < 0) return { error: 'A price cannot be negative. Use 0 for a free book.' }
+
+  return { value }
+}
+
+/**
  * Put one of the author's own books in front of readers.
  *
  * The book must already exist and belong to them -- a listing describes a book
  * rather than creating one, so the upload path stays the single way a file
  * enters ReadHub.
+ *
+ * Submitting no longer publishes. The listing goes to `pending` and waits for
+ * an administrator; `isPublic` is raised by the approval, not by this. Readers
+ * were previously shown a book the moment its author pressed save, which left
+ * nothing at all between an arbitrary file at an arbitrary price and the
+ * catalogue.
+ *
+ * What this never does is LOWER `isPublic`. An author may list a book they had
+ * already shared as an ordinary reader, and a new review step is not a reason
+ * to withdraw something that was already out there.
  */
 export const listBook = async (req: Request, res: Response) => {
   try {
@@ -198,15 +272,69 @@ export const listBook = async (req: Request, res: Response) => {
     const book = await Book.findOne({ _id: bookId, uploadedBy: req.user.id })
     if (!book) return res.status(404).json({ message: 'Book not found' })
 
+    if (currency !== undefined && !isSupportedCurrency(currency)) {
+      return res.status(400).json({ message: 'That currency is not supported' })
+    }
+
+    let nextPrice = book.priceMinor
+    if (priceMinor !== undefined) {
+      const parsed = readPriceMinor(priceMinor)
+      if ('error' in parsed) return res.status(400).json({ message: parsed.error })
+      nextPrice = parsed.value
+    }
+
+    /*
+      Whether a reviewer would have to look again.
+
+      An author editing their own blurb should not knock a live book off sale,
+      so an unchanged resubmission keeps the state it had. A changed price or
+      description does go back to the queue: an approval that survived any
+      later edit would mean approving one book and then selling a different
+      one at a different price, which is the obvious way around the review.
+    */
+    const changed =
+      book.synopsis !== synopsis ||
+      book.genre !== genre ||
+      book.language !== language ||
+      book.readingLevel !== readingLevel ||
+      book.priceMinor !== nextPrice ||
+      (currency !== undefined && book.currency !== currency)
+
+    const previousStatus = book.listingStatus
+    const wasLive = previousStatus === 'approved' || previousStatus === undefined
+    const asDraft = req.body?.draft === true
+
     book.authorProfile = profile._id
     book.synopsis = synopsis
     book.genre = genre
     book.language = language
     book.readingLevel = readingLevel
-    if (typeof priceMinor === 'number') book.priceMinor = Math.max(0, Math.round(priceMinor))
+    book.priceMinor = nextPrice
     if (currency) book.currency = currency
-    book.isPublic = true
-    book.listedAt = new Date()
+    if (!book.listedAt) book.listedAt = new Date()
+
+    let submitted = false
+    if (asDraft) {
+      book.listingStatus = 'draft'
+      book.listingRejectionReason = undefined
+    } else if (wasLive && !changed) {
+      /*
+        Left exactly as it was, status included.
+
+        A listing that predates review carries no status at all, and writing
+        'approved' onto it here would be this code deciding something a human
+        never did. Absent stays absent, and `approvedListingFilter` already
+        treats it as visible.
+      */
+    } else {
+      book.listingStatus = 'pending'
+      book.listingSubmittedAt = new Date()
+      book.listingRejectionReason = undefined
+      book.listingReviewedAt = undefined
+      book.listingReviewedBy = undefined
+      submitted = true
+    }
+
     await book.save()
 
     await AuthorProfile.updateOne(
@@ -214,20 +342,29 @@ export const listBook = async (req: Request, res: Response) => {
       { $set: { bookCount: await Book.countDocuments({ authorProfile: profile._id }) } },
     )
 
-    // The people who asked to hear from this author, and only them.
-    const followers = await AuthorFollow.find({ author: profile._id }).select('user').lean()
-    await notifyMany(
-      followers.map((f) => f.user),
-      {
-        type: 'AUTHOR_UPDATE',
-        category: 'books',
-        title: `${profile.penName} published a book`,
-        message: book.title,
-        actionRoute: 'author',
-        actionId: String(profile._id),
-        dedupeKey: `listing:${book._id}`,
-      },
-    )
+    if (submitted) {
+      await audit(req, {
+        category: 'activity',
+        action: 'book.listing.submitted',
+        target: { type: 'book', id: book._id, label: book.title },
+        metadata: {
+          priceMinor: book.priceMinor,
+          currency: book.currency,
+          // What it was before, so a resubmission after a rejection is
+          // distinguishable from a first submission in the log.
+          previousStatus: previousStatus ?? 'none',
+        },
+      })
+    }
+
+    /*
+      Followers are told at approval, not here.
+
+      This used to announce the book to every follower the instant it was
+      saved. With a queue in front of the catalogue that would be an
+      announcement of something nobody can open, and if the listing were then
+      rejected there would be no way to take the announcement back.
+    */
 
     return res.json(book)
   } catch (error) {
@@ -235,6 +372,18 @@ export const listBook = async (req: Request, res: Response) => {
   }
 }
 
+/**
+ * The author withdraws their own listing.
+ *
+ * It stops being offered and nothing else happens. The book stays, the file
+ * stays, and every reader who already has a copy keeps it -- copies are
+ * separate documents in their own libraries and are not touched here. Taking
+ * a book off sale is a decision about the shop, never about the people who
+ * already walked out with it.
+ *
+ * 'delisted' rather than back to 'draft', because the two are different
+ * questions later: a draft was never reviewed, a delisted listing was.
+ */
 export const unlistBook = async (req: Request, res: Response) => {
   try {
     if (!req.user?.id) return res.status(401).json({ message: 'Unauthorized' })
@@ -242,10 +391,16 @@ export const unlistBook = async (req: Request, res: Response) => {
     const bookId = param(req.params.bookId)
     const book = await Book.findOneAndUpdate(
       { _id: bookId, uploadedBy: req.user.id },
-      { $set: { isPublic: false }, $unset: { listedAt: 1 } },
+      { $set: { isPublic: false, listingStatus: 'delisted' }, $unset: { listedAt: 1 } },
       { new: true },
     )
     if (!book) return res.status(404).json({ message: 'Book not found' })
+
+    await audit(req, {
+      category: 'activity',
+      action: 'book.listing.withdrawn',
+      target: { type: 'book', id: book._id, label: book.title },
+    })
 
     return res.json({ message: 'No longer listed' })
   } catch (error) {
@@ -340,7 +495,9 @@ export const getAuthorDashboard = async (req: Request, res: Response) => {
     if (!profile) return res.status(404).json({ message: 'Create your author profile first' })
 
     const books = await Book.find({ authorProfile: profile._id })
-      .select('title pages ratingSum ratingCount listedAt')
+      .select(
+        'title pages ratingSum ratingCount listedAt priceMinor currency listingStatus listingRejectionReason listingSubmittedAt',
+      )
       .lean()
 
     const bookIds = books.map((book) => book._id)
@@ -384,6 +541,19 @@ export const getAuthorDashboard = async (req: Request, res: Response) => {
         rating: book.ratingCount ? book.ratingSum / book.ratingCount : null,
         ratingCount: book.ratingCount,
         listedAt: book.listedAt,
+        priceMinor: book.priceMinor,
+        currency: book.currency,
+        /*
+          Where each listing stands, and why if it was turned down. An author
+          whose book is sitting in a queue has no other way to find out, and a
+          rejection the author is never shown is a rejection they cannot fix.
+
+          Absent means it was listed before review existed, so it reads as
+          approved here for the same reason it is visible to readers.
+        */
+        listingStatus: book.listingStatus ?? 'approved',
+        listingSubmittedAt: book.listingSubmittedAt,
+        listingRejectionReason: book.listingRejectionReason,
       })),
     })
   } catch (error) {

@@ -54,6 +54,29 @@ export type AdminCapability =
    * that a submission exists and cannot look at it.
    */
   | 'authors.verify'
+  /**
+   * Approve or reject a book somebody wants to sell, and withdraw one.
+   *
+   * Not `moderation.act`: that decides whether something stays up after a
+   * reader complained about it. This decides whether a book goes on sale at
+   * all, before anyone has seen it -- a commerce judgement about price,
+   * description and whether the file is the book it claims to be.
+   *
+   * Not `authors.verify` either: that one exists to keep identity documents
+   * away from the roles that should not see them, and a book listing contains
+   * nothing of the kind. Tying the two together would force anyone reviewing
+   * listings to be trusted with passports.
+   */
+  | 'books.review'
+  /**
+   * Read and change the commission ReadHub takes from a book sale.
+   *
+   * Its own capability because it is the only setting here that changes what
+   * a third party -- the author -- is paid. `billing.plans` is about what we
+   * charge our own customers; this is about what we deduct from somebody
+   * else's money, and the two deserve to be grantable apart.
+   */
+  | 'commission.manage'
 
 /**
  * Who may do what.
@@ -76,6 +99,8 @@ const GRANTS: Record<AdminRole, AdminCapability[]> = {
     'admins.manage',
     'moderation.act',
     'authors.verify',
+    'books.review',
+    'commission.manage',
   ],
 
   /*
@@ -92,6 +117,15 @@ const GRANTS: Record<AdminRole, AdminCapability[]> = {
     'audit.read',
     'moderation.act',
     'authors.verify',
+    /*
+      Both of these are day-to-day product work: the listing queue has to be
+      cleared every morning or authors wait, and a commission rate is a
+      pricing decision a manager already makes for plans. Neither is hard to
+      undo -- a rate change binds nothing already sold, because every sale
+      froze its own rate.
+    */
+    'books.review',
+    'commission.manage',
   ],
 
   /*
