@@ -4,9 +4,11 @@ import { isValidObjectId } from 'mongoose'
 import PaymentIntent from '../models/paymentIntent.js'
 import User from '../models/User.js'
 import Plan, { type PlanAudience } from '../models/plan.js'
+import Community from '../models/community.js'
 import CommunityMember from '../models/communityMember.js'
 import { resolveByReference, startCheckout } from '../services/billing/checkout.js'
 import {
+  allowanceFor,
   clientLimitsFor,
   entitlementsFor,
   subscriptionSummary,
@@ -438,7 +440,11 @@ export const myBilling = async (req: Request, res: Response) => {
       if (!membership) return res.status(404).json({ message: 'Community not found' })
 
       communityRole = membership.role
-      context = { subjectType: 'community', subject: communityId }
+      // The id as Mongo holds it, not as the caller spelled it. `isValidObjectId`
+      // accepts either case, and the client is asked to check this echo against
+      // what it sent -- so echoing their spelling back would have it reject its
+      // own answer the moment the two came from different places.
+      context = { subjectType: 'community', subject: String(membership.community) }
     }
 
     const [summary, entitlements, clientLimits] = await Promise.all([
@@ -448,14 +454,59 @@ export const myBilling = async (req: Request, res: Response) => {
     ])
 
     /*
+      The one number this endpoint exists to make sayable.
+
+      Without it a screen can describe a plan and still cannot answer "why can
+      we not start another group?" except by trying and reading the 402 --
+      which is exactly the state the endpoint was added to fix. The ceiling
+      and the count come from the same places the gate itself reads, so the
+      page says the number the refusal would say.
+
+      `null` for the ceiling means no limit, and the client has `atCapacity`
+      for the comparison, because `3 >= null` is true.
+    */
+    const usage =
+      context.subjectType === 'community'
+        ? {
+            groups: (await Community.findById(context.subject).select('groupCount').lean())
+              ?.groupCount ?? 0,
+            groupCeiling: await allowanceFor(context, 'communities.unlimitedGroups'),
+          }
+        : undefined
+
+    /*
       `clientLimits` is the part the server cannot enforce.
 
       Sent separately from `entitlements` so a client cannot mistake one for
       the other: everything in `entitlements` is already enforced here, and
       everything in `clientLimits` is a number the client is trusted to honour.
     */
+    /*
+      A member may see the standing. Only the owner sees the money.
+
+      Membership is the right gate for "is this community at its limit?" --
+      any member can run into that and needs the answer. It is the wrong gate
+      for what the owner pays, whether their card is failing right now, and
+      whether they have cancelled without telling anybody. A community with an
+      open join policy admits a stranger instantly, and a minute later they
+      would have read all three.
+
+      So everyone gets the shape of it and the owner gets the rest. The rest
+      of the community API is stricter about less: the invite code is withheld
+      from anybody who cannot invite.
+    */
+    const isOwner = communityRole === 'owner'
+    const visibleSummary =
+      context.subjectType === 'community' && !isOwner
+        ? {
+            subscribed: summary.subscribed,
+            standing: summary.standing,
+            currentPeriodEnd: summary.currentPeriodEnd,
+          }
+        : summary
+
     return res.json({
-      subscription: summary,
+      subscription: visibleSummary,
       entitlements,
       clientLimits,
       /*
@@ -466,9 +517,7 @@ export const myBilling = async (req: Request, res: Response) => {
       */
       subjectType: context.subjectType,
       subjectId: String(context.subject),
-      ...(context.subjectType === 'community'
-        ? { canManage: communityRole === 'owner' }
-        : {}),
+      ...(context.subjectType === 'community' ? { canManage: isOwner, usage } : {}),
     })
   } catch (error) {
     return serverError(res, 'request failed', error)
