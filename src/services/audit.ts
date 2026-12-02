@@ -266,6 +266,23 @@ export const AUDIT_ACTIONS: { action: string; category: AuditCategory; label: st
   { action: 'member.role.changed', category: 'privileged', label: 'Member role changed' },
   { action: 'member.removed', category: 'privileged', label: 'Member removed' },
   { action: 'community.deleted', category: 'privileged', label: 'Community deleted' },
+  /*
+    `privileged`, not `activity`, and the difference is the TTL.
+
+    Deleting a reading group ends the conversation and the schedule that went
+    with it, and the question it raises -- "the group we were reading in is
+    gone, who did that?" -- is asked long after an activity row would have
+    expired.
+
+    `group.created` sits here for the same reason rather than among the
+    activity rows below. The group slot it spends is held for as long as the
+    group exists, so "who used these up" is asked well outside a ninety-day
+    window -- and an answer that expires while the condition it explains is
+    still in force is not an answer. The sociable half of the event is in the
+    community feed; this is the half somebody audits.
+  */
+  { action: 'group.deleted', category: 'privileged', label: 'Reading group deleted' },
+  { action: 'group.created', category: 'privileged', label: 'Reading group created' },
   { action: 'community.rules.updated', category: 'privileged', label: 'Community rules updated' },
   { action: 'author.kyc.submitted', category: 'privileged', label: 'Author identity submitted' },
   { action: 'author.kyc.approved', category: 'privileged', label: 'Author identity approved' },
