@@ -94,27 +94,33 @@ export const startKycUpload = async (req: Request, res: Response) => {
       })
     }
 
+    /*
+      A profile is NOT required to upload, only to submit.
+
+      Author setup asks for identity before it asks for a pen name and a
+      biography, which is the right order -- somebody should find out whether
+      they can sell here before writing their shop window. The key is
+      namespaced by user id, so nothing about it needs a profile to exist yet.
+    */
     const profile = await AuthorProfile.findOne({ user: req.user.id }).select('_id status').lean()
-    if (!profile) {
-      return res.status(404).json({ message: 'Create your author profile first' })
-    }
 
     /*
       Nothing to prove, nothing to mint.
 
-      Without these two checks any authenticated account with an author
-      profile could mint presigned PUTs in a loop and write unbounded data
-      into the private bucket. A query-presigned PUT cannot carry a size
-      condition -- only a POST policy can -- so refusing to issue one is the
-      control that is actually available here.
+      Without these checks any authenticated account could mint presigned PUTs
+      in a loop and write unbounded data into the private bucket. A
+      query-presigned PUT cannot carry a size condition -- only a POST policy
+      can -- so refusing to issue one is the control actually available here.
     */
-    if (profile.status === 'verified') {
+    if (profile?.status === 'verified') {
       return res.status(409).json({ message: 'You are already verified' })
     }
 
-    const open = await KycSubmission.exists({ author: profile._id, status: 'pending' })
-    if (open) {
-      return res.status(409).json({ message: 'Your last submission is still being reviewed' })
+    if (profile) {
+      const open = await KycSubmission.exists({ author: profile._id, status: 'pending' })
+      if (open) {
+        return res.status(409).json({ message: 'Your last submission is still being reviewed' })
+      }
     }
 
     const key = buildKey('kyc', req.user.id, EXTENSION_FOR[contentType] ?? 'bin')
