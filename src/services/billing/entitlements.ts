@@ -282,6 +282,17 @@ export async function subscriptionSummary(context: EntitlementContext) {
     subscribed: true as const,
     standing: 'live' as const,
     status: subscription.status,
+    /*
+      The id, not just the name.
+
+      A client deciding which plan somebody is already on had only `planName`
+      to compare against, and `name` carries no unique index -- the same
+      product ships at several intervals, so "Premium" monthly and "Premium"
+      yearly collide. A reader on the monthly one then found the yearly card
+      marked as theirs and could not upgrade, and a renamed plan made their
+      own plan look purchasable again.
+    */
+    planId: plan?._id ? String(plan._id) : undefined,
     planName: plan?.name,
     interval: plan?.interval,
     amountMinor: plan?.amountMinor,
