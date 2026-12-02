@@ -109,6 +109,21 @@ export const register = async (req: Request, res: Response) => {
   try {
     const { username, password } = req.body
     const email = normalizeEmail(req.body.email)
+
+    /*
+      What they said they were at the door.
+
+      Narrowed against the known set rather than stored as sent, and simply
+      omitted when it is anything else -- this is a record of an answer, not a
+      grant of anything, so a bad value is worth ignoring rather than refusing
+      a sign-up over.
+    */
+    const kind = String(req.body?.accountKind ?? '')
+    const accountKind = (['student', 'reader', 'author'] as const).includes(
+      kind as 'student' | 'reader' | 'author',
+    )
+      ? (kind as 'student' | 'reader' | 'author')
+      : undefined
     if (!username || !email || !password) {
       return res.status(400).json({ message: 'All fields are required' })
     }
@@ -134,6 +149,7 @@ export const register = async (req: Request, res: Response) => {
       username,
       email,
       password: hashedPassword,
+      ...(accountKind ? { accountKind } : {}),
     })
     await newUser.save()
     return res.status(201).json({ message: 'User registered successfully' })
@@ -248,6 +264,9 @@ export const login = async (req: Request, res: Response) => {
       message: 'Login successful',
       accessToken,
       role: user.role,
+      // What they said they were at sign-up. A record, never a permission --
+      // a client must not read this to decide what somebody may do.
+      accountKind: user.accountKind,
       ...(wantsTokenInBody(req) ? { refreshToken } : {}),
     })
   } catch (err) {
