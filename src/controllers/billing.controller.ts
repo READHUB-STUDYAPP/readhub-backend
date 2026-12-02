@@ -1,4 +1,5 @@
 import type { Request, Response } from 'express'
+import { isValidObjectId } from 'mongoose'
 
 import PaymentIntent from '../models/paymentIntent.js'
 import User from '../models/User.js'
@@ -393,7 +394,53 @@ export const myBilling = async (req: Request, res: Response) => {
   try {
     if (!req.user?.id) return res.status(401).json({ message: 'Unauthorized' })
 
-    const context = { subjectType: 'user' as const, subject: req.user.id }
+    /*
+      Whose billing is being asked about.
+
+      This only ever answered for the caller, which left the community half of
+      the system unreadable: `beginCheckout` and `cancelMySubscription` both
+      take a community, the gates weigh three features against one, and
+      nothing could tell a client whether a community was subscribed, on what,
+      or until when. A screen that cannot read a standing cannot offer to fix
+      it, which is why the community pages had no offer on them at all.
+
+      Membership is the gate, not ownership. Being refused a reading group is
+      something any member can run into, and "this community is at its limit"
+      is the answer they need -- the difference ownership makes is whether
+      there is a button under it, and that is the client's to decide.
+    */
+    const payerType = param(req.query.payerType) || 'user'
+    if (!['user', 'community'].includes(payerType)) {
+      return res.status(400).json({ message: 'Unknown payer' })
+    }
+
+    let context = { subjectType: 'user' as 'user' | 'community', subject: req.user.id }
+    let communityRole: string | undefined
+
+    if (payerType === 'community') {
+      const communityId = param(req.query.communityId)
+      if (!isValidObjectId(communityId)) {
+        return res.status(400).json({ message: 'Invalid community id' })
+      }
+
+      const membership = await CommunityMember.findOne({
+        community: communityId,
+        user: req.user.id,
+      })
+        .select('role')
+        .lean()
+
+      /*
+        404 rather than 403, matching how the rest of the community API treats
+        a stranger: whether a community exists is not something to confirm to
+        somebody who is not in it.
+      */
+      if (!membership) return res.status(404).json({ message: 'Community not found' })
+
+      communityRole = membership.role
+      context = { subjectType: 'community', subject: communityId }
+    }
+
     const [summary, entitlements, clientLimits] = await Promise.all([
       subscriptionSummary(context),
       entitlementsFor(context),
@@ -407,7 +454,22 @@ export const myBilling = async (req: Request, res: Response) => {
       the other: everything in `entitlements` is already enforced here, and
       everything in `clientLimits` is a number the client is trusted to honour.
     */
-    return res.json({ subscription: summary, entitlements, clientLimits })
+    return res.json({
+      subscription: summary,
+      entitlements,
+      clientLimits,
+      /*
+        Echoed so a cached client answer cannot be mistaken for a different
+        subject's. The billing summary is cached per session on the web, and
+        one shape serving both the reader and every community they are in is
+        exactly the arrangement where the wrong standing gets shown.
+      */
+      subjectType: context.subjectType,
+      subjectId: String(context.subject),
+      ...(context.subjectType === 'community'
+        ? { canManage: communityRole === 'owner' }
+        : {}),
+    })
   } catch (error) {
     return serverError(res, 'request failed', error)
   }

@@ -146,6 +146,14 @@ export async function refuseLockedGroup(
       feature: 'communities.unlimitedGroups',
       upgradeRequired: true,
       locked: true,
+      /*
+        The community that has to renew, which is not necessarily one the
+        reader looking at this owns. Said plainly so the client can send them
+        to the right place -- or, for a member who cannot buy anything, say
+        whose decision it is.
+      */
+      subjectType: 'community',
+      subjectId: String(group.community),
     })
   } catch {
     /*

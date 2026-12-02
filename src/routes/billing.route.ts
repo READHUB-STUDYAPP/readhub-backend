@@ -65,7 +65,15 @@ router.post('/checkout', billingLimiter, beginCheckout)
 router.get('/confirm', billingLimiter, confirmCheckout)
 router.post('/confirm', billingLimiter, confirmCheckout)
 
-/** The caller's own subscription and what it entitles them to. */
+/**
+ * A subscription and what it entitles its subject to.
+ *
+ * The caller's own by default. `?payerType=community&communityId=...` asks
+ * about a community instead, for any member of it -- the community features
+ * are weighed against the community, and a screen that cannot read that
+ * standing cannot offer to fix it. `canManage` says whether this particular
+ * member is the owner, which is who may actually buy or cancel.
+ */
 router.get('/me', myBilling)
 
 /**

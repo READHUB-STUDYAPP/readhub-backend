@@ -342,6 +342,8 @@ export const updateCommunity = async (req: Request, res: Response) => {
           res,
           'communities.customCover',
           'A custom cover is part of a paid plan. Nothing was saved -- try again without the cover, or upgrade the community.',
+          undefined,
+          { type: 'community', id: communityId },
         )
       }
     }
