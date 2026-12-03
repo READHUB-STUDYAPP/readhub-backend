@@ -40,6 +40,32 @@ export const approvedListingFilter: QueryFilter<IBook> = {
   $or: [{ listingStatus: 'approved' }, { listingStatus: { $exists: false } }],
 }
 
+/**
+ * Matches a book that is actually on sale in the shop.
+ *
+ * `approvedListingFilter` is NOT this, and reading it as though it were is a
+ * mistake worth spelling out, because the shop made it. That filter answers
+ * one question -- has review passed? -- and its grandfather arm,
+ * `listingStatus: { $exists: false }`, matches every document that was never
+ * a listing at all: every reader's private upload, and every copy handed to a
+ * buyer. Used bare, it offered the whole `books` collection for sale.
+ *
+ * Every other caller in this codebase supplies the missing half.
+ * `publicListingsOf` adds the author and `isPublic`; `freeToAddFilter` adds
+ * `isPublic` and excludes anything priced. This is that half, named once, so
+ * the next surface does not have to remember to reassemble it.
+ *
+ * The three parts are each load-bearing: `authorProfile` says a human listed
+ * it, `isPublic` says approval actually published it, and a price above zero
+ * says it is for sale rather than given away.
+ */
+export const onSaleFilter: QueryFilter<IBook> = {
+  authorProfile: { $exists: true },
+  isPublic: true,
+  priceMinor: { $gt: 0 },
+  ...approvedListingFilter,
+}
+
 /** A listing a human looked at and refused. Never in front of a reader again. */
 const REFUSED_LISTING = {
   listingStatus: { $in: ['rejected', 'delisted'] as BookListingStatus[] },
@@ -263,6 +289,17 @@ const bookSchema = new Schema<IBook>(
 // The review queue: pending listings, oldest first. Without this it is a
 // collection scan over every book in the system to find the handful waiting.
 bookSchema.index({ listingStatus: 1, listingSubmittedAt: 1 })
+
+/*
+  One copy of a book per reader.
+
+  The grant path created a buyer's copy by looking for one and writing if it
+  found none, which a webhook and the retry sweep arriving together both pass
+  -- leaving two identical rows in one library, each with its own reading
+  progress. Sparse because only a copy carries a source: every original has
+  none, and they must not collide with each other.
+*/
+bookSchema.index({ uploadedBy: 1, sourceBookId: 1 }, { unique: true, sparse: true })
 
 const Book: Model<IBook> = mongoose.model<IBook>('Book', bookSchema)
 

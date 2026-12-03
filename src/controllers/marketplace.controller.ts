@@ -2,7 +2,7 @@ import type { Request, Response } from 'express'
 import { isValidObjectId, Types } from 'mongoose'
 
 import AuthorProfile from '../models/authorProfile.js'
-import Book, { approvedListingFilter } from '../models/Books.js'
+import Book, { onSaleFilter } from '../models/Books.js'
 import BookSale from '../models/bookSale.js'
 import User from '../models/User.js'
 import { acceptingPayments } from '../models/billingSwitch.js'
@@ -12,15 +12,32 @@ import { startBookCheckout } from '../services/billing/checkout.js'
 /**
  * The shop.
  *
- * Everything here reads `approvedListingFilter` and nothing reads `isPublic`
- * on its own. `isPublic` is a flag approval happens to raise, so a surface
- * built on it alone shows books review turned down, books review has not seen
- * yet, and books that were withdrawn -- which is how an unapproved manuscript
- * ends up on sale.
+ * Everything here reads `onSaleFilter`, and the first version of this file
+ * read `approvedListingFilter` instead -- which sounds like the same thing and
+ * is half of it. That filter asks only whether review passed, and its
+ * grandfather arm matches every document that never was a listing: every
+ * reader's private upload, and every copy handed to a buyer. The shop listed
+ * all of them, by title and cover, to anybody signed in.
+ *
+ * The lesson is worth keeping beside the fix. A filter named after what it
+ * permits reads like an authorization check, and this one answers a different
+ * question from the one its name suggests.
  */
 
 const PAGE_MAX = 50
 const PAGE_DEFAULT = 20
+
+/**
+ * How far into the catalogue paging may reach.
+ *
+ * Not a product limit -- nobody pages to ten thousand -- but a bound on what
+ * one request may ask the database to do. Deep paging with an unindexed sort
+ * costs more the further it goes, and the cost is paid by everybody else.
+ */
+const SKIP_MAX = 10_000
+
+/** Longest search text accepted. A pattern is matched against every title. */
+const SEARCH_MAX = 100
 
 const param = (value: unknown): string => (Array.isArray(value) ? value[0] : String(value ?? ''))
 
@@ -77,17 +94,49 @@ function shape(
   }
 }
 
+/**
+ * A failure the caller is told about, and a cause only we see.
+ *
+ * The first version of this file returned `(error as Error).message` straight
+ * to the client in all three handlers -- which `serverError` in the billing
+ * controller exists to forbid, and its comment says why: a Mongoose cast
+ * error names models and schema paths, and a driver error fingerprints the
+ * stack. It also logged nothing, so the message reached whoever was probing
+ * and nobody else.
+ */
+function shopError(res: Response, error: unknown): Response {
+  console.error('[marketplace] request failed', error)
+  return res.status(500).json({ message: 'Something went wrong. Please try again.' })
+}
+
 /** Books on sale, newest first within whatever was asked for. */
 export const listMarketplaceBooks = async (req: Request, res: Response) => {
   try {
     if (!req.user?.id) return res.status(401).json({ message: 'Unauthorized' })
 
-    const q = param(req.query.q).trim()
-    const genre = param(req.query.genre).trim()
-    const skip = Math.max(0, Number(req.query.skip) || 0)
-    const limit = Math.min(PAGE_MAX, Math.max(1, Number(req.query.limit) || PAGE_DEFAULT))
+    /*
+      `param` can hand back an array element, which is not necessarily a
+      string -- `?q[0][$ne]=x` arrives as an object and `.trim()` on it throws.
+      Coerced here so a malformed query is an empty search rather than a 500
+      carrying a stack trace.
+    */
+    const q = String(param(req.query.q) ?? '').trim().slice(0, SEARCH_MAX)
+    const genre = String(param(req.query.genre) ?? '').trim().slice(0, SEARCH_MAX)
 
-    const filter: Record<string, unknown> = { ...approvedListingFilter }
+    /*
+      Both ends bounded, which `skip` was not.
+
+      `limit` was capped and `skip` had only a floor, and the sort is on a
+      field with no index -- so a blocking sort is bounded by `skip + limit`
+      and nothing bounded `skip`. A single request with `skip=5000000` makes
+      the database retain five million documents and fail, and a loop of them
+      at the general rate limit is a cheap way for any signed-in account to
+      make the shop stop working for everybody.
+    */
+    const skip = Math.min(SKIP_MAX, Math.max(0, Math.trunc(Number(req.query.skip) || 0)))
+    const limit = Math.min(PAGE_MAX, Math.max(1, Math.trunc(Number(req.query.limit) || PAGE_DEFAULT)))
+
+    const filter: Record<string, unknown> = { ...onSaleFilter }
     if (genre && genre !== 'all') filter.genre = genre
     if (q) {
       /*
@@ -139,7 +188,7 @@ export const listMarketplaceBooks = async (req: Request, res: Response) => {
       total,
     })
   } catch (error) {
-    return res.status(500).json({ message: (error as Error).message })
+    return shopError(res, error)
   }
 }
 
@@ -151,7 +200,7 @@ export const getMarketplaceBook = async (req: Request, res: Response) => {
     const bookId = param(req.params.bookId)
     if (!isValidObjectId(bookId)) return res.status(404).json({ message: 'Book not found' })
 
-    const book = await Book.findOne({ _id: bookId, ...approvedListingFilter })
+    const book = await Book.findOne({ _id: bookId, ...onSaleFilter })
       .select(LISTING_FIELDS)
       .lean()
     if (!book) return res.status(404).json({ message: 'Book not found' })
@@ -170,7 +219,7 @@ export const getMarketplaceBook = async (req: Request, res: Response) => {
       reviewCount: row.ratingCount ?? 0,
     })
   } catch (error) {
-    return res.status(500).json({ message: (error as Error).message })
+    return shopError(res, error)
   }
 }
 
@@ -231,6 +280,6 @@ export const buyMarketplaceBook = async (req: Request, res: Response) => {
 
     return res.json({ link: started.link, txRef: started.txRef, reused: started.reused })
   } catch (error) {
-    return res.status(500).json({ message: (error as Error).message })
+    return shopError(res, error)
   }
 }

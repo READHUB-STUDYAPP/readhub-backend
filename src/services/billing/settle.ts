@@ -16,6 +16,7 @@ import Plan from '../../models/plan.js'
 import Subscription from '../../models/subscription.js'
 import { linkFlutterwaveSubscription } from './lifecycle.js'
 import { auditSystem } from '../audit.js'
+import { notify } from '../notification.service.js'
 import { announcePayment, announcePaymentProblem } from './notify.js'
 import { type FlwTransaction, paidAmountMinor, verifyTransaction } from './flutterwave.js'
 
@@ -288,12 +289,36 @@ async function targetFromIntent(
   */
   if (intent.purpose === 'book') {
     if (!intent.book) return { reason: 'A book purchase with no book on it' }
+
+    /*
+      Paying twice for the SAME book is suspicious. Paying for two books in a
+      minute is a good afternoon.
+
+      The first version of this returned without ever setting `suspicious`,
+      reasoning about the second case and quietly covering the first -- so a
+      second charge for one book produced a payment row, no sale (the unique
+      index refuses it), no audit entry and no warning. Nothing in the system
+      could tell you it had happened, on the one purchase type where the buyer
+      has nothing recurring to notice.
+
+      The intent carries the book, so asking is one query.
+    */
+    const alreadyPaid = await Payment.findOne({
+      subject: intent.subject,
+      purpose: 'book',
+      book: intent.book,
+    })
+      .select('paidAt')
+      .lean()
+
     return {
       kind: 'initial',
       subjectType: intent.payerType,
       subject: intent.subject,
       purpose: 'book',
       bookId: intent.book,
+      suspicious: Boolean(alreadyPaid),
+      previousPaidAt: alreadyPaid?.paidAt,
     }
   }
 
@@ -302,7 +327,10 @@ async function targetFromIntent(
   const previous = await Payment.find({
     subjectType: intent.payerType,
     subject: intent.subject,
-    purpose: 'subscription',
+    // Not 'subscription': a legacy row has no `purpose` and would be missed,
+    // which turns every existing subscriber's renewal into a first payment and
+    // stops the double-charge detector firing for them. See `targetFromCustomer`.
+    purpose: { $ne: 'book' },
   })
     .sort({ paidAt: -1 })
     .limit(1)
@@ -348,13 +376,28 @@ async function targetFromCustomer(
     read an unexplained charge as a second copy of a book somebody bought once
     -- granting it again and recording a sale that nobody made.
   */
-  const previous = await Payment.find({ customerEmail: email, purpose: 'subscription' })
+  /*
+    Anything that is not a book, which is not the same as "is a subscription".
+
+    `purpose` has a schema default, and a Mongoose default applies only when a
+    document is created. Every payment taken before this field existed has no
+    `purpose` at all, so `{ purpose: 'subscription' }` matched none of them --
+    and this is the path every recurring renewal takes, because Flutterwave
+    issues its own reference for later debits. Written that way, every existing
+    subscriber would have been charged on schedule, found no earlier payment to
+    attach it to, been granted nothing, and lapsed. Silently: this path returns
+    before `refuse()`, so there would have been no audit entry and no row in
+    the ungranted-payments count either.
+
+    `$ne: 'book'` matches the absent field and asks the same question safely.
+  */
+  const previous = await Payment.find({ customerEmail: email, purpose: { $ne: 'book' } })
     .sort({ paidAt: -1 })
     .limit(1)
     .lean()
 
   const last = previous[0]
-  if (!last) return { reason: `No earlier subscription payment from ${email} to attach this to` }
+  if (!last) return { reason: `No earlier payment from ${email} to attach this to` }
 
   const subscription = await Subscription.findOne({
     subjectType: last.subjectType,
@@ -407,15 +450,59 @@ async function applyBookPayment(payment: IPayment): Promise<void> {
 
   const book = await Book.findById(payment.book).lean()
   if (!book) {
+    /*
+      The book was deleted between paying and settling. There is nothing to
+      hand over and no amount of retrying will produce one.
+
+      Recorded and marked applied rather than left unapplied. The retry sweep
+      takes the fifty oldest unapplied payments every few minutes, so a
+      permanently ungrantable one sits at the head of that queue for ever and
+      fifty of them starve every newer payment behind them. Marking it stops
+      the jam; the audit entry is what makes sure somebody can still find the
+      person who paid and has nothing.
+    */
     console.error('[billing] book payment for a book that is gone', {
       payment: String(payment._id),
       book: String(payment.book),
+      buyer: String(payment.subject),
+      amountMinor: payment.amountMinor,
     })
+
+    await auditSystem({
+      category: 'money',
+      action: 'book.purchase.ungrantable',
+      target: { type: 'book', id: String(payment.book) },
+      metadata: {
+        payment: String(payment._id),
+        buyer: String(payment.subject),
+        amountMinor: payment.amountMinor,
+        currency: payment.currency,
+        reason: 'the book no longer exists',
+      },
+    })
+
+    payment.extendedTo = new Date()
+    await payment.save()
     return
   }
 
   const rateBps = await currentCommissionBps()
-  const split = splitPrice(book.priceMinor ?? payment.amountMinor, rateBps)
+  /*
+    What was actually charged, not what the book says it costs now.
+
+    `book.priceMinor` is a field its author may edit at any moment, including
+    between the card being charged and this running -- a window that is the
+    webhook round trip at best, and up to the settle delay plus a sweep
+    interval when a webhook is lost. Reading it here meant the sale could
+    record a figure nobody ever paid, in either direction, and `BookSale`
+    exists precisely to be the frozen answer to "what was this author owed,
+    and why".
+
+    `payment.amountMinor` is what the provider reported taking, and
+    `targetFromIntent` has already refused anything below the amount frozen on
+    the intent. It is the only number here that money actually moved for.
+  */
+  const split = splitPrice(payment.amountMinor, rateBps)
 
   try {
     await BookSale.create({
@@ -457,25 +544,71 @@ async function applyBookPayment(payment: IPayment): Promise<void> {
     .lean()
 
   if (!existingCopy) {
-    await Book.create({
-      title: book.title,
-      coverImageUrl: book.coverImageUrl,
-      fileUrl: book.fileUrl,
-      pages: book.pages,
-      uploadedBy: payment.subject,
-      sourceBookId: book._id,
+    try {
+      await Book.create({
+        title: book.title,
+        coverImageUrl: book.coverImageUrl,
+        fileUrl: book.fileUrl,
+        pages: book.pages,
+        uploadedBy: payment.subject,
+        sourceBookId: book._id,
+        /*
+          The copy is not a listing and must never look like one. Not public,
+          no price, no author profile -- the same shape Explore makes for a
+          free book. Anything more would put a bought book back on the shelf
+          as a free one, where `freeToAddFilter` would hand it to anybody.
+        */
+        isPublic: false,
+      })
+    } catch (error) {
       /*
-        The copy is not a listing and must never look like one. Not public, no
-        price, no author profile -- the same shape Explore makes for a free
-        book. Anything more would put a bought book back on the shelf as a
-        free one, where `freeToAddFilter` would hand it to anybody.
+        The other worker got there first. The check above is a courtesy; the
+        unique index is what decides, because the webhook and the sweep reach
+        this together often enough that checking first is a race with somebody
+        else's reading progress in it.
       */
-      isPublic: false,
-    })
+      if ((error as { code?: number })?.code !== 11000) throw error
+    }
   }
 
   payment.extendedTo = new Date()
   await payment.save()
+
+  /*
+    The entry and the notice, both of which the subscription path has and this
+    did not.
+
+    The audit entry answers "they say they paid and have nothing". The notice
+    matters more: the first live payment on this platform showed what it costs
+    to take money and show somebody nothing at all -- a reader in that position
+    pays again, which on a book is a second charge nobody would have caught
+    until this commit's sibling fix started flagging it.
+  */
+  await auditSystem({
+    category: 'money',
+    action: 'book.purchase.granted',
+    target: { type: 'book', id: String(book._id), label: book.title },
+    metadata: {
+      payment: String(payment._id),
+      buyer: String(payment.subject),
+      priceMinor: split.priceMinor,
+      commissionBps: split.commissionBps,
+      authorEarningsMinor: split.authorEarningsMinor,
+      currency: payment.currency,
+    },
+  })
+
+  await notify({
+    user: String(payment.subject),
+    type: 'PAYMENT_SUCCESSFUL',
+    category: 'system',
+    title: 'Your book is ready',
+    message: `${book.title} is in your library.`,
+    actionRoute: '/library',
+    // Keyed on the charge, so the webhook and the sweep both reaching this
+    // payment cannot tell the same buyer about it twice.
+    dedupeKey: `book:${payment.flwTransactionId}:${String(payment.subject)}`,
+  })
 
   console.log('[billing] book sold', {
     book: String(book._id),

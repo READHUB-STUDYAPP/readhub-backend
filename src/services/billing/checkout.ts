@@ -139,7 +139,10 @@ export async function startCheckout(input: {
   const existing = await PaymentIntent.findOne({
     payerType: input.payerType,
     subject: input.subject,
-    purpose: 'subscription',
+    // Not 'subscription': an intent created before this field existed has no
+    // `purpose`, and missing it here reopens the double-click hole this guard
+    // is the whole point of.
+    purpose: { $ne: 'book' },
     plan: plan._id,
     status: 'pending',
     expiresAt: { $gt: new Date() },
@@ -180,7 +183,7 @@ export async function startCheckout(input: {
           ordinary afternoon, and without this a reader with a novel in their
           basket would be handed that link when they tried to subscribe.
         */
-        purpose: 'subscription',
+        purpose: { $ne: 'book' },
         status: 'pending',
         expiresAt: { $gt: new Date() },
         checkoutLink: { $exists: true },
@@ -409,6 +412,28 @@ export async function startBookCheckout(input: {
 
   if (existing?.checkoutLink) {
     return { ok: true, link: existing.checkoutLink, txRef: existing.txRef, reused: true }
+  }
+
+  /*
+    An intent with no link: the call to the provider never came back.
+
+    The subscription path has had this branch from the start and the book path
+    went without it, which was the more dangerous omission of the two. A
+    timeout does not mean nothing happened -- Flutterwave may well have opened
+    a payable session before the connection dropped, which is exactly why the
+    unknown branch below tells the buyer not to pay again. Falling through
+    here would hand them a second payable link on their next tap, for the same
+    book, with the first one still live.
+
+    Left pending for the sweep to resolve rather than reused or replaced.
+  */
+  if (existing) {
+    return {
+      ok: false,
+      status: 409,
+      message:
+        'A payment for this book is already being set up. Give it a moment rather than starting another.',
+    }
   }
 
   const txRef = `rh_bk_${crypto.randomUUID()}`
