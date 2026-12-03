@@ -8,6 +8,9 @@ import { notifyBookSubmitted } from '../services/notifyReviewers.js'
 import Book, { approvedListingFilter, MAX_PRICE_MINOR } from '../models/Books.js'
 import { currentCommissionBps, splitPrice } from '../models/commissionSetting.js'
 import { isSupportedCurrency } from '../models/money.js'
+import { Types } from 'mongoose'
+
+import BookSale from '../models/bookSale.js'
 import BookReview from '../models/bookReview.js'
 import ReadingSession from '../models/readingSession.js'
 import User from '../models/User.js'
@@ -571,16 +574,88 @@ export const unlistBook = async (req: Request, res: Response) => {
 
 /* --------------------------------------------------------------- reviews */
 
+/**
+ * Whether this reader is entitled to rate this book.
+ *
+ * Until now, nothing asked. `upsertReview` checked that the rating was a
+ * number from one to five and that a book existed under the id, and then
+ * accepted it -- from anybody, about anything, including a manuscript no
+ * administrator had approved and a book the rater had never opened.
+ *
+ * That is survivable on a reading app and not on a shop. A listing's rating
+ * is the first thing a buyer looks at, so an ungated rating endpoint is a way
+ * to push a rival's book down the page, or one's own up it, and the cost
+ * lands on an author's income. The gate belongs here rather than in the
+ * browser: the endpoint is a single request away from anybody who opens a
+ * console, so a rule drawn only on screen stops exactly the people who were
+ * not the problem.
+ *
+ * Owning it means one of two things, because there are two ways to come by a
+ * book. A paid listing can only be had by buying it, and the sale is the
+ * record. A free one is taken from Explore, which copies the file into the
+ * reader's own library with `sourceBookId` pointing back at the original --
+ * and the original is what a review is filed against, so the copy is what
+ * proves the reader has it.
+ *
+ * An author cannot rate their own book, which hardly needs saying until the
+ * alternative is a five-star review on every listing from the person selling
+ * it.
+ */
+async function mayReview(
+  userId: string,
+  book: { _id: Types.ObjectId; uploadedBy: Types.ObjectId; isPublic?: boolean },
+): Promise<{ ok: true } | { ok: false; status: number; message: string }> {
+  /*
+    Nothing private is reviewable. A book that is not public is either an
+    unapproved listing or somebody's own upload, and in both cases a rating on
+    it is either meaningless or a way of confirming it exists.
+  */
+  if (!book.isPublic) {
+    return { ok: false, status: 404, message: 'Book not found' }
+  }
+
+  if (String(book.uploadedBy) === userId) {
+    return {
+      ok: false,
+      status: 409,
+      message: 'You cannot review your own book.',
+    }
+  }
+
+  const bought = await BookSale.exists({ book: book._id, buyer: userId })
+  if (bought) return { ok: true }
+
+  // The free half: a copy in their own library, taken from this original.
+  const copied = await Book.exists({ uploadedBy: userId, sourceBookId: book._id })
+  if (copied) return { ok: true }
+
+  return {
+    ok: false,
+    status: 403,
+    message: 'Only someone who has this book can review it.',
+  }
+}
+
 export const listReviews = async (req: Request, res: Response) => {
   try {
     const bookId = param(req.params.bookId)
+
+    /*
+      Read the book first, and only answer for a public one.
+
+      Reviews were listed for any id at all, so the endpoint confirmed that a
+      private upload or an unapproved listing existed and told you what people
+      had said about it. Reading reviews stays open to everybody -- a shop
+      whose ratings only subscribers can see is not a shop -- but only for
+      something actually on display.
+    */
+    const book = await Book.findById(bookId).select('ratingSum ratingCount isPublic').lean()
+    if (!book?.isPublic) return res.status(404).json({ message: 'Book not found' })
 
     const reviews = await BookReview.find({ book: bookId, deletedAt: { $exists: false } })
       .sort({ createdAt: -1 })
       .limit(50)
       .lean()
-
-    const book = await Book.findById(bookId).select('ratingSum ratingCount').lean()
 
     return res.json({
       reviews,
@@ -611,6 +686,9 @@ export const upsertReview = async (req: Request, res: Response) => {
 
     const book = await Book.findById(bookId)
     if (!book) return res.status(404).json({ message: 'Book not found' })
+
+    const allowed = await mayReview(req.user.id, book)
+    if (!allowed.ok) return res.status(allowed.status).json({ message: allowed.message })
 
     const user = await User.findById(req.user.id).select('username').lean()
     const existing = await BookReview.findOne({ book: bookId, user: req.user.id })
