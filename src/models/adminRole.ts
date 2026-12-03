@@ -63,6 +63,20 @@ export type AdminCapability =
    * else's money, and the two deserve to be grantable apart.
    */
   | 'commission.manage'
+  /**
+   * Decide a withdrawal, and read the bank mandate behind it.
+   *
+   * Not `commission.manage`, although both concern money leaving. That one is
+   * granted to a manager on the explicit grounds that a rate change "is not
+   * hard to undo: a change binds nothing already sold" -- and that argument
+   * does not survive being reused for a transfer, which cannot be undone at
+   * all once a bank has made it.
+   *
+   * This file's own threshold for owner-only is `billing.switch`, "the two
+   * things that are hard to undo". A payout is harder to undo than pausing
+   * payments, so it belongs at that tier rather than one below it.
+   */
+  | 'payouts.manage'
 
 /**
  * Who may do what.
@@ -86,6 +100,7 @@ const GRANTS: Record<AdminRole, AdminCapability[]> = {
     'moderation.act',
     'authors.verify',
     'commission.manage',
+    'payouts.manage',
   ],
 
   /*
@@ -160,7 +175,7 @@ export const FALLBACK_ADMIN_ROLE: AdminRole = 'manager'
  * here are granted only to a role somebody chose. Nothing is taken away by
  * that: there was nothing there to take.
  */
-export const GRANTED_BY_ROLE_ONLY: AdminCapability[] = ['commission.manage']
+export const GRANTED_BY_ROLE_ONLY: AdminCapability[] = ['commission.manage', 'payouts.manage']
 
 /**
  * What an administrator may actually do, given the role recorded on their

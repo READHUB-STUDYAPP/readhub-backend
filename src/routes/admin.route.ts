@@ -35,6 +35,11 @@ import {
   listAuditLog,
 } from '../controllers/auditAdmin.controller.js'
 import { authenticate } from '../middlewares/auth.middleware.js'
+import {
+  adminDecideWithdrawal,
+  adminListWithdrawals,
+  adminViewMandate,
+} from '../controllers/wallet.controller.js'
 import { requireAdmin, requireCapability } from '../middlewares/rbac.js'
 import {
   getMe,
@@ -296,6 +301,31 @@ router.get('/books/listings', adminListBookListings)
 router.post('/books/listings/:bookId/decision', adminDecideBookListing)
 /* Withdraws an approved listing. Copies already in readers' libraries stay. */
 router.post('/books/listings/:bookId/delist', adminDelistBook)
+
+/*
+  Paying authors.
+
+  Behind `commission.manage` rather than a capability of its own: both answer
+  the same question -- what does somebody outside this company receive -- and
+  splitting them would mean an administrator who sets the rate cannot see what
+  it produced.
+*/
+router.get('/withdrawals', requireCapability('payouts.manage'), adminListWithdrawals)
+/*
+  The account number, fetched separately and recorded when it is.
+
+  The queue deliberately does not carry it. A list that did would hand every
+  payout mandate ever filed to anybody who opened the screen, which is the
+  same mistake the identity queue made with a legal name -- so the number is
+  read once, by the person about to make the transfer, through a route that
+  writes down that they looked.
+*/
+router.get('/withdrawals/:withdrawalId/mandate', requireCapability('payouts.manage'), adminViewMandate)
+router.post(
+  '/withdrawals/:withdrawalId/decision',
+  requireCapability('payouts.manage'),
+  adminDecideWithdrawal,
+)
 
 router.get('/commission', requireCapability('commission.manage'), adminGetCommission)
 router.patch('/commission', requireCapability('commission.manage'), adminSetCommission)
