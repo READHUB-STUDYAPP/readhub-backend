@@ -3,6 +3,15 @@ import mongoose from 'mongoose'
 
 import AuthorProfile from '../models/authorProfile.js'
 import BookSale from '../models/bookSale.js'
+/*
+  Imported for its side effect, which is the whole reason it is here.
+
+  `--undo` populates the payment behind each sale, and mongoose will only
+  populate a ref whose model has been registered. A script that imports just
+  the collections it names directly gets `MissingSchemaError` at the moment it
+  tries -- after connecting, after reporting, with nothing written.
+*/
+import Payment from '../models/payment.js'
 import User from '../models/User.js'
 import { CLEARING_DAYS } from '../services/authorWallet.js'
 
@@ -92,6 +101,8 @@ function requireStaging(): void {
 
 async function main(): Promise<void> {
   requireStaging()
+  // Referenced so the import is not elided; registration is what matters.
+  void Payment
 
   const apply = process.argv.includes('--apply')
   const undo = process.argv.includes('--undo')
