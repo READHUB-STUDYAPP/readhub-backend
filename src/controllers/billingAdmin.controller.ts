@@ -986,9 +986,18 @@ export const adminSetFeatureGate = async (req: Request, res: Response) => {
 /** Money as it stands, and anything that needs a human. */
 export const adminBillingOverview = async (_req: Request, res: Response) => {
   try {
-    const [active, pastDue, cancelling, pendingIntents, stuck, ungranted, uncancellable] =
-      await Promise.all([
+    const [
+      active,
+      pastDue,
+      cancelling,
+      pendingIntents,
+      stuck,
+      ungranted,
+      uncancellable,
+      disputed,
+    ] = await Promise.all([
       Subscription.countDocuments({ status: 'active' }),
+      Payment.countDocuments({ disputedAt: { $exists: true } }),
       Subscription.countDocuments({ status: 'past_due' }),
       Subscription.countDocuments({ status: 'cancelling' }),
       PaymentIntent.countDocuments({ status: 'pending' }),
@@ -1029,6 +1038,16 @@ export const adminBillingOverview = async (_req: Request, res: Response) => {
       needsAttention: stuck,
       ungrantedPayments: ungranted,
       uncancellableSubscriptions: uncancellable,
+      /*
+        Refunds and chargebacks nobody has looked at.
+
+        Nothing is undone automatically when money goes back -- a buyer keeps
+        their book, a subscriber keeps their period -- so this number is the
+        only thing standing between a reversal and nobody noticing. It counts
+        what has been flagged, not what has been resolved, because resolving
+        one is a decision a person makes outside this system.
+      */
+      disputedPayments: disputed,
     })
   } catch (error) {
     return serverError(res, 'admin request failed', error)

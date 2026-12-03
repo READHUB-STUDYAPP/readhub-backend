@@ -41,6 +41,23 @@ export interface IPayment extends Document {
   plan?: Types.ObjectId
   /** Absent on a subscription. */
   book?: Types.ObjectId
+
+  /**
+   * Somebody asked for this money back.
+   *
+   * A flag and nothing else. Nothing in this codebase un-grants on it: the
+   * copy stays in the buyer's library, the sale still records what the author
+   * was owed, and the subscription keeps whatever it was given. That is a
+   * deliberate choice rather than an omission -- revoking automatically means
+   * a provider's retry, a partial refund or a mistaken dispute can take a
+   * book off somebody's shelf, and the money has already left whatever we do.
+   * A person decides, with the facts in front of them.
+   */
+  disputedAt?: Date
+  /** What the provider called it. Their vocabulary, kept verbatim. */
+  disputeKind?: string
+  /** Why, as far as the provider said. */
+  disputeNote?: string
   subscription?: Types.ObjectId
   /** The checkout this came from. Only ever set on an initial payment. */
   intent?: Types.ObjectId
@@ -75,6 +92,10 @@ const paymentSchema = new Schema<IPayment>(
     */
     plan: { type: Schema.Types.ObjectId, ref: 'Plan' },
     book: { type: Schema.Types.ObjectId, ref: 'Book', index: true },
+
+    disputedAt: { type: Date, index: true },
+    disputeKind: { type: String, trim: true, maxlength: 80 },
+    disputeNote: { type: String, trim: true, maxlength: 500 },
     subscription: { type: Schema.Types.ObjectId, ref: 'Subscription' },
     intent: { type: Schema.Types.ObjectId, ref: 'PaymentIntent' },
     amountMinor: { type: Number, required: true, min: 1 },

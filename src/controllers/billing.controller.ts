@@ -16,8 +16,9 @@ import {
 } from '../services/billing/entitlements.js'
 import { isSignedByFlutterwave } from '../services/billing/flutterwave.js'
 import { cancelFor, onProviderCancellation } from '../services/billing/lifecycle.js'
-import { audit } from '../services/audit.js'
+import { audit, auditSystem } from '../services/audit.js'
 import { acceptingPayments } from '../models/billingSwitch.js'
+import Payment from '../models/payment.js'
 import PaymentEvent from '../models/paymentEvent.js'
 import {
   markEventProcessed,
@@ -394,6 +395,30 @@ export const flutterwaveWebhook = async (req: Request, res: Response) => {
       return res.status(200).end()
     }
 
+    /*
+      Money going back the other way.
+
+      Refunds and chargebacks used to be recorded and dropped, which meant a
+      reversal left no mark on the payment it reversed -- somebody could buy a
+      book, charge it back, keep the copy, and the only trace was an event row
+      nobody reads.
+
+      Flagged and left alone, on purpose. Nothing here un-grants: the copy
+      stays, the sale still says what the author was owed, and a subscription
+      keeps what it was given. Revoking automatically would let a provider's
+      retry, a partial refund or a mistaken dispute take a book off somebody's
+      shelf, and the money has already moved whatever we do. A person decides.
+    */
+    if (REVERSAL_EVENTS.some((prefix) => eventType.startsWith(prefix))) {
+      await flagDisputedPayment({
+        flwTransactionId: String(transactionId),
+        eventType,
+        note: typeof body?.data?.status === 'string' ? body.data.status : undefined,
+      })
+      await markEventProcessed(dedupeKey)
+      return res.status(200).end()
+    }
+
     if (!eventType.startsWith('charge.')) {
       await markEventProcessed(dedupeKey)
       return res.status(200).end()
@@ -431,6 +456,79 @@ export const flutterwaveWebhook = async (req: Request, res: Response) => {
       Flutterwave retrying is the only thing that will get it looked at again.
     */
     if (!res.headersSent) res.status(500).end()
+  }
+}
+
+/**
+ * The event names that mean money is going back.
+ *
+ * Matched by prefix because providers add suffixes -- `refund.completed`,
+ * `chargeback.created`, `dispute.opened` -- and a new one appearing should
+ * raise the flag rather than be silently dropped for not matching a list
+ * somebody wrote in 2026.
+ */
+const REVERSAL_EVENTS = ['refund', 'chargeback', 'dispute', 'reversal'] as const
+
+/**
+ * Marks a payment as disputed. Changes nothing else, deliberately.
+ *
+ * Never throws into the webhook: a reversal we failed to record must not make
+ * us answer 500 and have the provider retry forever. Loud in the log and in
+ * the audit trail, because this is money leaving and somebody has to look.
+ */
+async function flagDisputedPayment(input: {
+  flwTransactionId: string
+  eventType: string
+  note?: string
+}): Promise<void> {
+  try {
+    const payment = await Payment.findOneAndUpdate(
+      { flwTransactionId: input.flwTransactionId },
+      {
+        $set: {
+          disputedAt: new Date(),
+          disputeKind: input.eventType.slice(0, 80),
+          ...(input.note ? { disputeNote: input.note.slice(0, 500) } : {}),
+        },
+      },
+      { new: true },
+    )
+
+    if (!payment) {
+      console.warn('[billing] REVERSAL for a transaction we have no payment for', {
+        flwTransactionId: input.flwTransactionId,
+        eventType: input.eventType,
+      })
+      return
+    }
+
+    console.warn('[billing] REVERSAL FLAGGED -- a human needs to decide', {
+      payment: String(payment._id),
+      purpose: payment.purpose,
+      subject: String(payment.subject),
+      amountMinor: payment.amountMinor,
+      eventType: input.eventType,
+    })
+
+    await auditSystem({
+      category: 'money',
+      action: 'payment.disputed',
+      target: { type: 'payment', id: String(payment._id) },
+      metadata: {
+        eventType: input.eventType,
+        purpose: payment.purpose,
+        subject: String(payment.subject),
+        book: payment.book ? String(payment.book) : undefined,
+        amountMinor: payment.amountMinor,
+        currency: payment.currency,
+        note: input.note,
+        /* Said in the entry itself, so nobody reading it later assumes the
+           system already dealt with it. */
+        action: 'flagged only -- nothing was revoked',
+      },
+    })
+  } catch (error) {
+    console.error('[billing] could not flag a reversal', error)
   }
 }
 
