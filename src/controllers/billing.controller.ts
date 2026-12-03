@@ -436,7 +436,12 @@ export const myBilling = async (req: Request, res: Response) => {
         community: communityId,
         user: req.user.id,
       })
-        .select('role')
+        // `community` as well as the role, because the id echoed back is taken
+        // from this document rather than from the query string. Selecting only
+        // the role left it undefined, `String(undefined)` made the subject the
+        // literal "undefined", and the first query to cast it threw -- a 500 on
+        // every community read, which no build or typecheck can see.
+        .select('role community')
         .lean()
 
       /*
