@@ -38,6 +38,7 @@ import { authenticate } from '../middlewares/auth.middleware.js'
 import {
   adminDecideWithdrawal,
   adminListWithdrawals,
+  adminViewMandate,
 } from '../controllers/wallet.controller.js'
 import { requireAdmin, requireCapability } from '../middlewares/rbac.js'
 import {
@@ -309,10 +310,20 @@ router.post('/books/listings/:bookId/delist', adminDelistBook)
   splitting them would mean an administrator who sets the rate cannot see what
   it produced.
 */
-router.get('/withdrawals', requireCapability('commission.manage'), adminListWithdrawals)
+router.get('/withdrawals', requireCapability('payouts.manage'), adminListWithdrawals)
+/*
+  The account number, fetched separately and recorded when it is.
+
+  The queue deliberately does not carry it. A list that did would hand every
+  payout mandate ever filed to anybody who opened the screen, which is the
+  same mistake the identity queue made with a legal name -- so the number is
+  read once, by the person about to make the transfer, through a route that
+  writes down that they looked.
+*/
+router.get('/withdrawals/:withdrawalId/mandate', requireCapability('payouts.manage'), adminViewMandate)
 router.post(
   '/withdrawals/:withdrawalId/decision',
-  requireCapability('commission.manage'),
+  requireCapability('payouts.manage'),
   adminDecideWithdrawal,
 )
 

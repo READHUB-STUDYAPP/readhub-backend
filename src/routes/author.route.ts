@@ -22,12 +22,13 @@ import {
   myKycStatus,
 } from '../controllers/kyc.controller.js'
 import {
+  cancelWithdrawal,
   getEarnings,
   getWallet,
   requestWithdrawal,
 } from '../controllers/wallet.controller.js'
 import { authenticate } from '../middlewares/auth.middleware.js'
-import { billingLimiter } from '../middlewares/rateLimit.js'
+import { billingLimiter, billingReadLimiter } from '../middlewares/rateLimit.js'
 import { requireAdmin, requireCapability } from '../middlewares/rbac.js'
 
 const router = express.Router()
@@ -70,9 +71,11 @@ router.get('/me/dashboard', getAuthorDashboard)
   expensive for us -- it is a row a person has to act on, and a loop of them
   is a queue nobody can clear.
 */
-router.get('/me/wallet', getWallet)
-router.get('/me/earnings', getEarnings)
+router.get('/me/wallet', billingReadLimiter, getWallet)
+router.get('/me/earnings', billingReadLimiter, getEarnings)
 router.post('/me/withdrawals', billingLimiter, requestWithdrawal)
+/* Correcting a mistyped amount, while nobody has acted on it yet. */
+router.post('/me/withdrawals/:withdrawalId/cancel', billingLimiter, cancelWithdrawal)
 
 /**
  * @swagger

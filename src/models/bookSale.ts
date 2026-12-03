@@ -99,6 +99,16 @@ const bookSaleSchema = new Schema<IBookSale>(
 bookSaleSchema.index({ authorProfile: 1, soldAt: -1 })
 
 /*
+  The same question, keyed the way the wallet actually asks it.
+
+  The index above is on the author's PROFILE; every wallet query matches on
+  `author`, the user. So the index written for "what did this author earn"
+  was never used by the thing that asks it, and each wallet load scanned the
+  whole collection several times over.
+*/
+bookSaleSchema.index({ author: 1, soldAt: -1 })
+
+/*
   One sale per buyer per book, and one sale per payment.
 
   Put here before anything writes to this collection, because the failure it

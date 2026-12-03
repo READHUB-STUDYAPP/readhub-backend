@@ -1,30 +1,25 @@
 import { Types } from 'mongoose'
 
 import BookSale from '../models/bookSale.js'
+import { type CurrencyCode } from '../models/money.js'
 import Withdrawal, { HOLDS_BALANCE } from '../models/withdrawal.js'
 
 /**
  * What an author has earned, what they can ask for, and why the two differ.
  *
- * Computed every time, never stored. A balance field is a number that can
- * drift from the sales underneath it -- a webhook retried, a payout written
- * twice, a migration that touched one and not the other -- and the drift is
- * silent until an author says the figure is wrong, by which point nothing can
- * be reconstructed. Here the sales ARE the balance; this only adds them up.
+ * Computed every time, never stored. A balance field drifts from the sales
+ * underneath it -- a webhook retried, a payout written twice, a migration
+ * that touched one and not the other -- and the drift is silent until an
+ * author says the figure is wrong. Here the sales ARE the balance.
  */
 
 /**
  * How long a sale waits before it can be withdrawn.
  *
- * Money arrives from the provider immediately and can go back for weeks: a
- * card is disputed, a buyer's bank reverses it, a refund is agreed. Paying an
- * author within minutes of a sale means paying out of money that may not stay
- * ours, and the only way to get it back is to ask somebody who has already
- * spent it.
- *
- * Seven days is long enough to catch the ordinary reversal and short enough
- * that writing is still worth doing. It is not a cash-flow device, and the
- * screen says so plainly rather than leaving an author to guess.
+ * Money arrives from the provider at once and can go back for weeks: a card
+ * disputed, a bank reversing, a refund agreed. Paying within minutes of a
+ * sale means paying out of money that may not stay ours, and the only way to
+ * get it back is to ask somebody who has already spent it.
  */
 export const CLEARING_DAYS = 7
 
@@ -33,44 +28,65 @@ export const CLEARING_DAYS = 7
  *
  * Every payout costs a transfer fee and a person's attention, and a request
  * for fifty naira costs more than it moves. The floor is on the REQUEST, not
- * on earning -- somebody below it has not lost anything, they are waiting.
+ * on earning -- somebody below it is waiting, not losing.
  */
 export const MIN_WITHDRAWAL_MINOR = 500_000
 
 export interface WalletSummary {
-  currency: string
-  /** Everything ever earned, settled or not. The headline figure. */
+  currency: CurrencyCode
   lifetimeMinor: number
-  /** Earned, past the clearing window, not already spoken for. */
   availableMinor: number
-  /** Earned but still inside the clearing window. */
+  /** Earned, still inside the clearing window. Genuinely on its way. */
   clearingMinor: number
-  /** Held by a request that is waiting, approved or already paid. */
+  /**
+   * Earned, past the window, and attached to a payment somebody disputed.
+   *
+   * Reported apart from `clearingMinor` because it is not clearing and never
+   * will. Folded together, an author was shown money that had gone back to a
+   * card as "still on its way", with no date, for ever.
+   */
+  disputedMinor: number
   withdrawnMinor: number
-  /** When the oldest clearing sale becomes available. */
+  /**
+   * How far the holds exceed what has cleared.
+   *
+   * Normally zero. It is not zero when a sale is disputed after a withdrawal
+   * against it was approved, and that is exactly the state somebody needs to
+   * see rather than have clamped away -- it is the only moment the system can
+   * notice it is about to overpay, or already has.
+   */
+  overdrawnMinor: number
   nextClearsAt?: Date
   salesCount: number
   minimumMinor: number
   clearingDays: number
+  /**
+   * Set when an author has sales in more than one currency.
+   *
+   * Nothing here can add those together, and a wallet that tried produced a
+   * number that was a quantity of nothing. When this is set the figures are
+   * for `currency` alone and the rest need a person.
+   */
+  mixedCurrency?: CurrencyCode[]
+}
+
+/** The one place that decides which sales may be paid for. */
+function salesMatch(author: Types.ObjectId, currency: CurrencyCode) {
+  return { author, currency }
 }
 
 /**
- * Sales an author may actually be paid for.
+ * Sales an author may actually be paid for: past the window, and not attached
+ * to a payment somebody has disputed.
  *
- * Two conditions, and the second is the one that is easy to forget. Past the
- * clearing window, AND not attached to a payment somebody has disputed --
- * because a charged-back sale is money we no longer have, and paying it out
- * means paying twice from one side of the ledger.
- *
- * The dispute flag is deliberately advisory everywhere else in the system:
- * nothing un-grants a book automatically, because a provider's retry or a
- * mistaken dispute should not take somebody's library away. Here it is not
- * advisory. Handing over money is the one action that cannot be reversed by
- * a person looking at it afterwards.
+ * The dispute flag is advisory everywhere else in this system -- nothing
+ * un-grants a book, because a provider's retry or a mistaken dispute must not
+ * take somebody's library away. Here it is not advisory. Handing over money
+ * is the one action that cannot be reversed by a person looking at it
+ * afterwards.
  */
-function clearedSalesPipeline(author: Types.ObjectId, before: Date) {
+function undisputed() {
   return [
-    { $match: { author, soldAt: { $lte: before } } },
     {
       $lookup: {
         from: 'payments',
@@ -80,20 +96,29 @@ function clearedSalesPipeline(author: Types.ObjectId, before: Date) {
       },
     },
     /*
-      A sale with no payment row is kept. `payment` is optional on a sale and
-      a row written before that link existed has none -- dropping those would
-      quietly reduce what an author is owed, which is the worse mistake of the
-      two available here.
+      A sale with no payment row is kept. `payment` is optional and a row
+      written before that link existed has none; dropping those would quietly
+      reduce what an author is owed, which is the worse of the two mistakes.
     */
-    {
-      $match: {
-        $or: [
-          { paymentRow: { $size: 0 } },
-          { 'paymentRow.disputedAt': { $exists: false } },
-        ],
-      },
-    },
+    { $match: { 'paymentRow.disputedAt': { $exists: false } } },
   ]
+}
+
+/**
+ * The currency an author's wallet is denominated in, and whether there is
+ * more than one.
+ *
+ * Every sale is in naira today, which is exactly when hardcoding it is
+ * invisible and wrong. An author may price a book in any supported currency,
+ * so this reads what the sales actually say.
+ */
+async function currenciesOf(author: Types.ObjectId): Promise<CurrencyCode[]> {
+  const rows = await BookSale.aggregate([
+    { $match: { author } },
+    { $group: { _id: '$currency', total: { $sum: '$authorEarningsMinor' } } },
+    { $sort: { total: -1 } },
+  ])
+  return rows.map((row) => (row._id ?? 'NGN') as CurrencyCode)
 }
 
 /** The whole picture, for the author's own wallet screen. */
@@ -101,82 +126,107 @@ export async function walletFor(authorId: string): Promise<WalletSummary> {
   const author = new Types.ObjectId(authorId)
   const clearsBefore = new Date(Date.now() - CLEARING_DAYS * 24 * 60 * 60 * 1000)
 
-  const [lifetime, cleared, pendingSale, held] = await Promise.all([
+  const currencies = await currenciesOf(author)
+  const currency: CurrencyCode = currencies[0] ?? 'NGN'
+  const match = salesMatch(author, currency)
+
+  const [lifetime, cleared, disputed, nextSale, held] = await Promise.all([
     BookSale.aggregate([
-      { $match: { author } },
+      { $match: match },
       { $group: { _id: null, total: { $sum: '$authorEarningsMinor' }, count: { $sum: 1 } } },
     ]),
     BookSale.aggregate([
-      ...clearedSalesPipeline(author, clearsBefore),
+      { $match: { ...match, soldAt: { $lte: clearsBefore } } },
+      ...undisputed(),
       { $group: { _id: null, total: { $sum: '$authorEarningsMinor' } } },
     ]),
-    // The soonest a clearing sale becomes available, for "come back on the 9th".
-    BookSale.find({ author, soldAt: { $gt: clearsBefore } })
-      .sort({ soldAt: 1 })
-      .limit(1)
-      .select('soldAt')
-      .lean(),
+    // Past the window and disputed: money that is not coming, named as such.
+    BookSale.aggregate([
+      { $match: { ...match, soldAt: { $lte: clearsBefore } } },
+      {
+        $lookup: { from: 'payments', localField: 'payment', foreignField: '_id', as: 'paymentRow' },
+      },
+      { $match: { 'paymentRow.disputedAt': { $exists: true } } },
+      { $group: { _id: null, total: { $sum: '$authorEarningsMinor' } } },
+    ]),
+    /*
+      The soonest a sale becomes available -- and only one that actually will.
+      Computed without the dispute check, this promised a date belonging to a
+      sale that was never going to clear.
+    */
+    BookSale.aggregate([
+      { $match: { ...match, soldAt: { $gt: clearsBefore } } },
+      ...undisputed(),
+      { $sort: { soldAt: 1 } },
+      { $limit: 1 },
+      { $project: { soldAt: 1 } },
+    ]),
     Withdrawal.aggregate([
-      { $match: { author, status: { $in: HOLDS_BALANCE } } },
+      { $match: { author, currency, status: { $in: HOLDS_BALANCE } } },
       { $group: { _id: null, total: { $sum: '$amountMinor' } } },
     ]),
   ])
 
   const lifetimeMinor = lifetime[0]?.total ?? 0
   const clearedMinor = cleared[0]?.total ?? 0
+  const disputedMinor = disputed[0]?.total ?? 0
   const withdrawnMinor = held[0]?.total ?? 0
 
-  /*
-    Never below zero, even if the figures disagree.
+  const net = clearedMinor - withdrawnMinor
 
-    They should not -- a withdrawal is only ever approved against cleared
-    money -- but a disputed sale clearing out from under an approved request
-    can make them, and a negative balance on a screen is a bug report from
-    somebody who was simply shown arithmetic. The underlying rows are
-    unchanged and still add up; what is clamped is only what is displayed.
-  */
-  const availableMinor = Math.max(0, clearedMinor - withdrawnMinor)
-
-  const nextSale = pendingSale[0]
   return {
-    // Every sale so far is in naira. Carried from the sale rather than assumed,
-    // so the day that stops being true this reports it instead of lying.
-    currency: 'NGN',
+    currency,
     lifetimeMinor,
-    availableMinor,
-    clearingMinor: Math.max(0, lifetimeMinor - clearedMinor),
+    availableMinor: Math.max(0, net),
+    // Clearing is what is genuinely on its way: in-window, and not disputed.
+    clearingMinor: Math.max(0, lifetimeMinor - clearedMinor - disputedMinor),
+    disputedMinor,
     withdrawnMinor,
-    ...(nextSale
-      ? { nextClearsAt: new Date(nextSale.soldAt.getTime() + CLEARING_DAYS * 86_400_000) }
+    // Surfaced rather than clamped away. See the field's own note.
+    overdrawnMinor: Math.max(0, -net),
+    ...(nextSale[0]
+      ? { nextClearsAt: new Date(nextSale[0].soldAt.getTime() + CLEARING_DAYS * 86_400_000) }
       : {}),
     salesCount: lifetime[0]?.count ?? 0,
     minimumMinor: MIN_WITHDRAWAL_MINOR,
     clearingDays: CLEARING_DAYS,
+    ...(currencies.length > 1 ? { mixedCurrency: currencies } : {}),
   }
 }
 
 /**
- * Whether this author may ask for this amount, right now.
+ * Whether this author may be paid this amount, right now.
  *
- * Re-asked at the moment a request is made rather than trusting what a screen
- * was showing. The wallet it was drawn from may be minutes old, a sale may
- * have been disputed since, and the request is the thing that commits us.
+ * Asked at the moment of the request AND again before any money is released,
+ * because the clearing window is worthless otherwise: it exists to catch a
+ * reversal, and a reversal that lands after the request but before the
+ * transfer would otherwise never be noticed by anything.
  */
 export async function mayWithdraw(
   authorId: string,
   amountMinor: number,
-): Promise<{ ok: true } | { ok: false; status: number; message: string }> {
+  { enforceMinimum = true }: { enforceMinimum?: boolean } = {},
+): Promise<{ ok: true; wallet: WalletSummary } | { ok: false; status: number; message: string }> {
   if (!Number.isInteger(amountMinor) || amountMinor < 1) {
     return { ok: false, status: 400, message: 'Enter an amount to withdraw' }
   }
 
   const wallet = await walletFor(authorId)
 
-  if (amountMinor < MIN_WITHDRAWAL_MINOR) {
+  if (wallet.mixedCurrency) {
+    return {
+      ok: false,
+      status: 409,
+      message:
+        'Your sales are in more than one currency. We cannot total those automatically -- write to us and we will sort it out.',
+    }
+  }
+
+  if (enforceMinimum && amountMinor < MIN_WITHDRAWAL_MINOR) {
     return {
       ok: false,
       status: 400,
-      message: `The smallest withdrawal is ${MIN_WITHDRAWAL_MINOR / 100} naira.`,
+      message: `The smallest withdrawal is ${MIN_WITHDRAWAL_MINOR / 100}.`,
     }
   }
 
@@ -186,10 +236,55 @@ export async function mayWithdraw(
       status: 409,
       message:
         wallet.clearingMinor > 0
-          ? `You have ${wallet.availableMinor / 100} naira available. The rest is still clearing.`
-          : `You have ${wallet.availableMinor / 100} naira available.`,
+          ? `You have ${wallet.availableMinor / 100} available. The rest is still clearing.`
+          : `You have ${wallet.availableMinor / 100} available.`,
     }
   }
 
+  return { ok: true, wallet }
+}
+
+/**
+ * Whether money may be released against a request that already exists.
+ *
+ * The request's own hold is excluded from the holds, because it is the thing
+ * being paid -- counting it would make every approved withdrawal look
+ * unaffordable.
+ */
+export async function stillCovered(
+  authorId: string,
+  amountMinor: number,
+  withdrawalId: Types.ObjectId,
+): Promise<{ ok: true } | { ok: false; message: string }> {
+  const author = new Types.ObjectId(authorId)
+  const clearsBefore = new Date(Date.now() - CLEARING_DAYS * 24 * 60 * 60 * 1000)
+
+  const wallet = await walletFor(authorId)
+
+  const [otherHolds] = await Withdrawal.aggregate([
+    {
+      $match: {
+        author,
+        _id: { $ne: withdrawalId },
+        currency: wallet.currency,
+        status: { $in: HOLDS_BALANCE },
+      },
+    },
+    { $group: { _id: null, total: { $sum: '$amountMinor' } } },
+  ])
+
+  const cleared = await BookSale.aggregate([
+    { $match: { author, currency: wallet.currency, soldAt: { $lte: clearsBefore } } },
+    ...undisputed(),
+    { $group: { _id: null, total: { $sum: '$authorEarningsMinor' } } },
+  ])
+
+  const coverage = (cleared[0]?.total ?? 0) - (otherHolds?.total ?? 0)
+  if (amountMinor > coverage) {
+    return {
+      ok: false,
+      message: `Only ${coverage / 100} of this is still covered by cleared sales -- a sale behind it may have been reversed. Do not transfer.`,
+    }
+  }
   return { ok: true }
 }
