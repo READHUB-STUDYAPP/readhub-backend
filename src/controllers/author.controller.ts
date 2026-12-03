@@ -684,32 +684,48 @@ export const upsertReview = async (req: Request, res: Response) => {
       return res.status(400).json({ message: 'A rating is a whole number from 1 to 5' })
     }
 
-    const book = await Book.findById(bookId)
+    const found = await Book.findById(bookId)
+    if (!found) return res.status(404).json({ message: 'Book not found' })
+
+    /*
+      A rating belongs to the listing, not to the copy in somebody's library.
+
+      A reader who buys a book gets their own row pointing back at the
+      original, and their library shows them that row -- so a review left from
+      there would land on the copy. Nobody would ever see it: the shop reads
+      the listing's counters, and the copy is private to one person. Every
+      buyer rating a book would push the number up on their own invisible
+      document while the listing stayed at zero for ever.
+
+      Resolved to the root here rather than asked of the caller, because the
+      caller has no way to know which of the two ids it is holding.
+    */
+    const book = found.sourceBookId ? await Book.findById(found.sourceBookId) : found
     if (!book) return res.status(404).json({ message: 'Book not found' })
 
     const allowed = await mayReview(req.user.id, book)
     if (!allowed.ok) return res.status(allowed.status).json({ message: allowed.message })
 
     const user = await User.findById(req.user.id).select('username').lean()
-    const existing = await BookReview.findOne({ book: bookId, user: req.user.id })
+    const existing = await BookReview.findOne({ book: book._id, user: req.user.id })
 
     if (existing) {
       const delta = rating - existing.rating
       existing.rating = rating
       existing.body = req.body?.body
       await existing.save()
-      if (delta !== 0) await Book.updateOne({ _id: bookId }, { $inc: { ratingSum: delta } })
+      if (delta !== 0) await Book.updateOne({ _id: book._id }, { $inc: { ratingSum: delta } })
       return res.json(existing)
     }
 
     const review = await BookReview.create({
-      book: bookId,
+      book: book._id,
       user: req.user.id,
       reviewerName: user?.username ?? 'A reader',
       rating,
       body: req.body?.body,
     })
-    await Book.updateOne({ _id: bookId }, { $inc: { ratingSum: rating, ratingCount: 1 } })
+    await Book.updateOne({ _id: book._id }, { $inc: { ratingSum: rating, ratingCount: 1 } })
 
     return res.status(201).json(review)
   } catch (error) {
