@@ -344,6 +344,162 @@ export const adminUpdatePlan = async (req: Request, res: Response) => {
  * Archive, never delete. People are subscribed to it, and a subscription
  * pointing at a row that no longer exists is a subscription nobody can explain.
  */
+/**
+ * Changes what a plan costs.
+ *
+ * An administrator should be able to reprice a product whenever they like,
+ * and until now the API simply refused -- `adminUpdatePlan` answers 409 on
+ * `amountMinor` and tells them to archive it and create a new one by hand.
+ * That is the right mechanism and the wrong amount of work: it means retyping
+ * the name, the description and every entitlement, and getting any of them
+ * subtly wrong produces two plans that are meant to be the same product and
+ * quietly are not.
+ *
+ * So this is that mechanism, done in one call and done exactly. The old plan
+ * is archived, a new one is created carrying everything except the price, and
+ * the two are linked in the audit trail so the history of what a product cost
+ * is readable afterwards.
+ *
+ * What it deliberately does NOT do is change what existing subscribers pay.
+ * Flutterwave enrols a subscription against a specific plan, and the amount on
+ * that plan is what their card is charged -- so editing it in place would
+ * charge people a price they never agreed to, and the first they would know is
+ * their bank statement. They stay on what they signed up for until they
+ * cancel; everybody arriving after this pays the new price.
+ */
+export const adminRepricePlan = async (req: Request, res: Response) => {
+  try {
+    if (!req.user?.id) return res.status(401).json({ message: 'Unauthorized' })
+
+    const plan = await Plan.findById(param(req.params.planId))
+    if (!plan) return res.status(404).json({ message: 'No such plan' })
+
+    /*
+      The free tier has no price to change. Its whole point is costing
+      nothing, and `amountMinor` on it is zero by definition -- what an
+      administrator wants when they reach for this on a free plan is to edit
+      its limits, which `adminUpdatePlan` already does.
+    */
+    if (plan.kind === 'free') {
+      return res.status(409).json({
+        message: 'The free tier has no price. Change its limits instead.',
+      })
+    }
+
+    const amountMinor = Number(req.body?.amountMinor)
+    if (!Number.isInteger(amountMinor) || amountMinor < 1) {
+      return res.status(400).json({ message: 'The amount must be a whole number of minor units' })
+    }
+
+    const currency = param(req.body?.currency) || plan.currency
+    if (!isSupportedCurrency(currency)) {
+      return res.status(400).json({ message: 'Unsupported currency' })
+    }
+
+    const interval = (param(req.body?.interval) || plan.interval) as PlanInterval
+    if (!['monthly', 'quarterly', 'yearly'].includes(interval)) {
+      return res.status(400).json({ message: 'Unknown interval' })
+    }
+
+    if (
+      amountMinor === plan.amountMinor &&
+      currency === plan.currency &&
+      interval === plan.interval
+    ) {
+      return res.status(409).json({ message: 'That is already what this plan costs' })
+    }
+
+    /*
+      The replacement first, and the provider before the archive.
+
+      Order matters because the two halves can fail independently. Archiving
+      first would leave a moment -- or, if Flutterwave refuses the new plan, a
+      permanent state -- where the product is on sale nowhere at all. Creating
+      first means the worst outcome is briefly having both, which is visible,
+      recoverable, and does not stop anybody buying.
+    */
+    const replacement = await Plan.create({
+      name: plan.name,
+      description: plan.description,
+      audience: plan.audience,
+      interval,
+      amountMinor,
+      currency,
+      kind: 'paid',
+      entitlements: plan.entitlements,
+      active: true,
+      createdBy: new Types.ObjectId(req.user.id),
+      replaces: plan._id,
+    })
+
+    const created = await createPaymentPlan({
+      name: `ReadHub ${plan.name}`,
+      money: { amountMinor, currency },
+      interval: FLW_INTERVAL[interval],
+    })
+
+    if (!created.ok) {
+      /*
+        The old plan is left on sale on purpose. Nothing has changed price,
+        the replacement exists but cannot be bought, and an administrator can
+        retry its setup -- which is strictly better than withdrawing a working
+        product because the provider was having a bad minute.
+      */
+      await audit(req, {
+        category: 'privileged',
+        action: 'plan.repriced',
+        outcome: 'failure',
+        target: { type: 'plan', id: plan._id, label: plan.name },
+        metadata: { reason: created.message, stage: 'provider', replacement: String(replacement._id) },
+      })
+
+      return res.status(502).json({
+        message:
+          'The new price was saved but Flutterwave would not accept it yet. The old price is still on sale. Retry setup on the new plan.',
+        plan: replacement,
+        reason: created.message,
+      })
+    }
+
+    replacement.flwPlanId = String(created.data.id)
+    await replacement.save()
+
+    plan.active = false
+    plan.archivedAt = new Date()
+    await plan.save()
+
+    // Stops new subscriptions starting on the old price. Existing ones keep
+    // renewing at what they agreed to, which is the entire point.
+    if (plan.flwPlanId) void deactivatePaymentPlan(plan.flwPlanId)
+
+    await audit(req, {
+      category: 'money',
+      action: 'plan.repriced',
+      target: { type: 'plan', id: replacement._id, label: replacement.name },
+      /*
+        Both prices, because "what did this product cost in March?" is the
+        question this entry exists to answer, and neither figure can be
+        recovered from the other afterwards.
+      */
+      metadata: {
+        from: { plan: String(plan._id), amountMinor: plan.amountMinor, currency: plan.currency, interval: plan.interval },
+        to: { amountMinor, currency, interval },
+      },
+    })
+
+    console.log('[billing] plan repriced', {
+      name: plan.name,
+      from: plan.amountMinor,
+      to: amountMinor,
+      by: req.user.id,
+    })
+
+    return res.status(201).json({ plan: replacement, archived: plan })
+  } catch (error) {
+    return serverError(res, 'admin request failed', error)
+  }
+}
+
 export const adminArchivePlan = async (req: Request, res: Response) => {
   try {
     const plan = await Plan.findById(param(req.params.planId))

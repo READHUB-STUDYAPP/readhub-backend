@@ -7,6 +7,7 @@ import {
   adminListPlans,
   adminListSubscriptions,
   adminReconcileNow,
+  adminRepricePlan,
   adminRetryPlanSetup,
   adminSetFeatureGate,
   adminGetBillingSwitch,
@@ -197,6 +198,15 @@ router.get('/billing/plans', adminListPlans)
 router.post('/billing/plans', requireCapability('billing.plans'), adminCreatePlan)
 router.patch('/billing/plans/:planId', requireCapability('billing.plans'), adminUpdatePlan)
 router.post('/billing/plans/:planId/retry-setup', requireCapability('billing.plans'), adminRetryPlanSetup)
+/*
+  Changing what a plan costs.
+
+  Its own route rather than a field on the update, because it is not an edit:
+  it archives one plan and creates another carrying everything but the price.
+  A PATCH that quietly replaced the row underneath the caller would be the
+  kind of surprise this codebase keeps out of the money paths.
+*/
+router.post('/billing/plans/:planId/reprice', requireCapability('billing.plans'), adminRepricePlan)
 router.delete('/billing/plans/:planId', requireCapability('billing.plans'), adminArchivePlan)
 
 router.get('/billing/features', adminListFeatures)
