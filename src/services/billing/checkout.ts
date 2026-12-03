@@ -1,7 +1,8 @@
 import crypto from 'crypto'
 import { Types } from 'mongoose'
 
-import Book, { approvedListingFilter } from '../../models/Books.js'
+import AuthorProfile from '../../models/authorProfile.js'
+import Book, { onSaleFilter } from '../../models/Books.js'
 import { isSupportedCurrency } from '../../models/money.js'
 import BookSale from '../../models/bookSale.js'
 import Plan, { type PlanAudience } from '../../models/plan.js'
@@ -357,8 +358,8 @@ export async function startBookCheckout(input: {
   customerEmail: string
   customerName?: string
 }): Promise<StartResult | { ok: false; status: number; message: string; owned?: true }> {
-  const book = await Book.findOne({ _id: input.bookId, ...approvedListingFilter })
-    .select('title priceMinor currency')
+  const book = await Book.findOne({ _id: input.bookId, ...onSaleFilter })
+    .select('title priceMinor currency authorProfile')
     .lean()
 
   /*
@@ -392,6 +393,21 @@ export async function startBookCheckout(input: {
     policy makes acceptable and no amount of client-side care prevents, since
     the reader may simply have two tabs.
   */
+  /*
+    The author must still be verified at the moment the money moves.
+
+    Verification can be withdrawn -- an administrator rejects a profile, or a
+    pen-name change drops it back to pending -- and neither touches the books.
+    So a rejected author's listings stayed on sale and stayed payable, which
+    then froze a `BookSale` owing money to somebody the platform had just
+    decided it could not vouch for. `getAuthor` already 404s their public page;
+    this is the same decision applied where it costs something.
+  */
+  const author = await AuthorProfile.findById(book.authorProfile).select('status').lean()
+  if (author?.status !== 'verified') {
+    return { ok: false, status: 404, message: 'That book is not for sale' }
+  }
+
   const owned = await BookSale.exists({ book: book._id, buyer: new Types.ObjectId(input.buyer) })
   if (owned) {
     return { ok: false, status: 409, message: 'This book is already in your library', owned: true }

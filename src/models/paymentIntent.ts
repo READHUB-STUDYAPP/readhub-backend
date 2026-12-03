@@ -141,6 +141,16 @@ paymentIntentSchema.index(
 // asked on every checkout, and the guard against a double-click charging twice.
 paymentIntentSchema.index({ payerType: 1, subject: 1, plan: 1, status: 1, expiresAt: -1 })
 
+/*
+  The same guard, for a book.
+
+  The index above has `plan` as its third key, which a book intent does not
+  have -- so the reuse lookup that stops a double tap buying a book twice was
+  a collection scan on every checkout. The guard against charging twice should
+  not be the slowest query in the file.
+*/
+paymentIntentSchema.index({ purpose: 1, subject: 1, book: 1, status: 1, expiresAt: 1 })
+
 // The reconciliation sweep: everything still pending, oldest first.
 paymentIntentSchema.index({ status: 1, createdAt: 1 })
 

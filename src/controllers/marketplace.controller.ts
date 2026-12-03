@@ -43,7 +43,7 @@ const param = (value: unknown): string => (Array.isArray(value) ? value[0] : Str
 
 /** The listing fields a shopper may see. An allowlist, not an omission list. */
 const LISTING_FIELDS =
-  'title coverImageUrl synopsis genre language readingLevel priceMinor currency ratingSum ratingCount authorProfile uploadedBy'
+  'title coverImageUrl synopsis genre language readingLevel priceMinor currency ratingSum ratingCount authorProfile'
 
 type ListingRow = {
   _id: Types.ObjectId
@@ -58,7 +58,6 @@ type ListingRow = {
   ratingSum?: number
   ratingCount?: number
   authorProfile?: Types.ObjectId
-  uploadedBy?: Types.ObjectId
 }
 
 /**
@@ -164,17 +163,13 @@ export const listMarketplaceBooks = async (req: Request, res: Response) => {
       .map((book) => book.authorProfile)
       .filter((id): id is Types.ObjectId => Boolean(id))
 
-    const authors = await AuthorProfile.find({ _id: { $in: authorIds } })
-      .select('penName photoUrl')
-      .lean()
+    const [authors, sales] = await Promise.all([
+      AuthorProfile.find({ _id: { $in: authorIds } }).select('penName photoUrl').lean(),
+      BookSale.find({ buyer: req.user.id, book: { $in: rows.map((book) => book._id) } })
+        .select('book')
+        .lean(),
+    ])
     const authorById = new Map(authors.map((author) => [String(author._id), author]))
-
-    const sales = await BookSale.find({
-      buyer: req.user.id,
-      book: { $in: rows.map((book) => book._id) },
-    })
-      .select('book')
-      .lean()
     const ownedIds = new Set(sales.map((sale) => String(sale.book)))
 
     return res.json({
