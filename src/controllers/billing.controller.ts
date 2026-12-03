@@ -4,6 +4,7 @@ import { isValidObjectId } from 'mongoose'
 import PaymentIntent from '../models/paymentIntent.js'
 import User from '../models/User.js'
 import Plan, { type PlanAudience } from '../models/plan.js'
+import { MONTHS_IN_YEAR } from '../models/yearlyDiscount.js'
 import Community from '../models/community.js'
 import CommunityMember from '../models/communityMember.js'
 import { resolveByReference, startCheckout } from '../services/billing/checkout.js'
@@ -57,11 +58,47 @@ export const listPlans = async (req: Request, res: Response) => {
       // `audience` included: without it a client cannot tell a reader plan from
       // a community one, so it cannot show the right list or send the right
       // payerType -- and sending the wrong one is refused.
-      .select('name description audience interval amountMinor currency entitlements')
+      /*
+        `yearlyOf` included, because a tier sold both ways is two rows with
+        the same name and a client that cannot tell them apart shows the same
+        plan twice with no sign they are the same thing. It is what lets a
+        screen put the year beside the month instead of beneath it.
+      */
+      .select(
+        'name description audience interval amountMinor currency entitlements yearlyOf yearlyDiscountBps',
+      )
       .sort({ amountMinor: 1 })
       .lean()
 
-    return res.json(plans)
+    /*
+      What a year saves, worked out here.
+
+      A screen wants to say "save 1,800 a year", and the only safe place to
+      subtract two prices is the side that charges them. Sending the monthly
+      figure and letting the browser do it is how an advertised saving and a
+      charged amount drift apart -- and the browser cannot even see the
+      monthly plan when its own tier is the only one in view.
+    */
+    const monthlyById = new Map(
+      plans.filter((plan) => plan.interval === 'monthly').map((plan) => [String(plan._id), plan]),
+    )
+
+    const withSavings = plans.map((plan) => {
+      if (plan.interval !== 'yearly' || !plan.yearlyOf) return plan
+      const monthly = monthlyById.get(String(plan.yearlyOf))
+      if (!monthly || monthly.currency !== plan.currency) return plan
+
+      const fullMinor = monthly.amountMinor * MONTHS_IN_YEAR
+      return {
+        ...plan,
+        // What twelve months would have cost, and the difference. Both sent
+        // whole so nothing downstream has to recompute either.
+        fullMinor,
+        savingMinor: Math.max(0, fullMinor - plan.amountMinor),
+      }
+    })
+
+    return res.json(withSavings)
   } catch (error) {
     return serverError(res, 'request failed', error)
   }
