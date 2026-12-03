@@ -37,8 +37,21 @@ import { CLEARING_DAYS } from '../services/authorWallet.js'
 /** Only these accounts. The seeded demo authors and nobody else. */
 const DEMO_EMAIL = /^demo\.[a-z]+@readhub\.study$/i
 
-/** Stamped onto anything moved, so `--undo` finds exactly what this made. */
-const MARKER = 'agedForStagingTest'
+/**
+ * `--undo` restores a sale's date from the payment that settled it.
+ *
+ * The first version stamped the original `soldAt` onto the sale under a key
+ * of its own and restored from that. The key is not in the schema, and
+ * Mongoose strips unknown paths on an update without saying so -- so the
+ * marker was never written, `--undo` found nothing, and the dates it promised
+ * to restore were gone the moment it ran.
+ *
+ * Restoring from `payment.paidAt` is better than the marker would have been
+ * even if it had worked. It is an independent record of when the money
+ * actually moved, written by settlement rather than by this script, so the
+ * undo derives the truth instead of trusting something this file wrote about
+ * itself.
+ */
 
 /**
  * Runs only where staging can be positively identified.
@@ -102,21 +115,38 @@ async function main(): Promise<void> {
   const ids = demoUsers.map((u) => u._id)
 
   if (undo) {
-    const moved = await BookSale.find({ author: { $in: ids }, [MARKER]: { $exists: true } }).lean()
+    /*
+      Every demo sale whose date no longer matches the payment that settled
+      it. That difference is what ageing produced, so it is also what undoing
+      it has to remove -- and a sale this script never touched has the two in
+      agreement and is left alone.
+    */
+    const sales = await BookSale.find({ author: { $in: ids }, payment: { $exists: true } })
+      .populate<{ payment: { paidAt: Date } }>('payment', 'paidAt')
+      .lean()
+
+    const moved = sales.filter(
+      (sale) =>
+        sale.payment?.paidAt && sale.soldAt.getTime() !== sale.payment.paidAt.getTime(),
+    )
+
     console.log(`[age] ${moved.length} sale(s) to put back`)
+    for (const sale of moved) {
+      console.log(
+        `  "${sale.bookTitle}"  ${sale.soldAt.toISOString()} -> ${sale.payment.paidAt.toISOString()}`,
+      )
+    }
+
     if (!apply) {
       console.log('[age] dry run. Re-run with --undo --apply.')
       await mongoose.disconnect()
       return
     }
+
     for (const sale of moved) {
-      const original = (sale as unknown as Record<string, Date>)[MARKER]
-      await BookSale.updateOne(
-        { _id: sale._id },
-        { $set: { soldAt: original }, $unset: { [MARKER]: '' } },
-      )
-      console.log(`[age] put back "${sale.bookTitle}" to ${original.toISOString()}`)
+      await BookSale.updateOne({ _id: sale._id }, { $set: { soldAt: sale.payment.paidAt } })
     }
+    console.log(`[age] put ${moved.length} sale(s) back to when they were paid`)
     await mongoose.disconnect()
     return
   }
@@ -131,7 +161,6 @@ async function main(): Promise<void> {
   const sales = await BookSale.find({
     author: { $in: ids },
     soldAt: { $gt: target },
-    [MARKER]: { $exists: false },
   }).lean()
 
   console.log(`[age] ${sales.length} sale(s) inside the clearing window`)
@@ -148,12 +177,7 @@ async function main(): Promise<void> {
   }
 
   for (const sale of sales) {
-    await BookSale.updateOne(
-      { _id: sale._id },
-      // The original date is kept on the row, so `--undo` restores the truth
-      // rather than guessing at it.
-      { $set: { soldAt: target, [MARKER]: sale.soldAt } },
-    )
+    await BookSale.updateOne({ _id: sale._id }, { $set: { soldAt: target } })
   }
   console.log(`[age] moved ${sales.length} sale(s) past the ${CLEARING_DAYS}-day window`)
 

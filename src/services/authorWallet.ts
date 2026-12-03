@@ -140,9 +140,21 @@ export async function walletFor(authorId: string): Promise<WalletSummary> {
       ...undisputed(),
       { $group: { _id: null, total: { $sum: '$authorEarningsMinor' } } },
     ]),
-    // Past the window and disputed: money that is not coming, named as such.
+    /*
+      Disputed, at any age: money that is not coming, named as such.
+
+      The window condition that used to be here looked harmless and was not.
+      A sale charged back on day two of seven fell outside this figure and
+      landed in `clearingMinor` instead -- so the author was shown it as
+      money on its way, with a date, while the statement beside it marked the
+      same sale as reversed. Which is the exact defect splitting these two
+      figures apart was meant to end, reintroduced seven days at a time.
+
+      A reversal does not become real when the window passes. It is real when
+      it happens.
+    */
     BookSale.aggregate([
-      { $match: { ...match, soldAt: { $lte: clearsBefore } } },
+      { $match: match },
       {
         $lookup: { from: 'payments', localField: 'payment', foreignField: '_id', as: 'paymentRow' },
       },
