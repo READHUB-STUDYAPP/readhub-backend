@@ -1,6 +1,7 @@
 import type { Request, Response } from 'express'
 import { isValidObjectId, Types } from 'mongoose'
 import Book, { freeToAddFilter, isPaidListing } from '../models/Books.js'
+import { rootOf } from '../services/bookSharing.js'
 import ReadingSession from '../models/readingSession.js'
 
 const errMessage = (error: unknown): string =>
@@ -233,6 +234,39 @@ export const setVisibility = async (req: Request, res: Response) => {
 
     if (typeof req.body?.isPublic !== 'boolean') {
       return res.status(400).json({ message: 'isPublic must be true or false' })
+    }
+
+    /*
+      You may share what you wrote. You may not share what you bought.
+
+      This was scoped to `uploadedBy` alone, which was right while the only
+      copies in a library were free ones taken from Explore. A bought book is
+      a copy too, carrying the original's file and owned by the buyer -- so
+      one purchase and one call to this endpoint made a paid book public, and
+      `freeToAddFilter` would then hand a permanent copy to anybody who asked.
+      Every other door was shut: `addToLibrary` refuses a priced listing,
+      `listBook` refuses a copy, buddy sharing resolves to the paid root. This
+      was the one with no check, and nothing walked through it until there
+      were bought copies to walk.
+
+      Checked against the ROOT rather than this row, because a copy of a copy
+      would otherwise launder the provenance one level at a time.
+    */
+    if (req.body.isPublic === true) {
+      const mine = await Book.findOne({ _id: bookId, uploadedBy: req.user.id })
+        .select('sourceBookId')
+        .lean()
+      if (!mine) return res.status(404).json({ message: 'Book not found' })
+
+      if (mine.sourceBookId) {
+        const root = await rootOf(mine.sourceBookId)
+        if (isPaidListing(root)) {
+          return res.status(403).json({
+            message:
+              'This is a book you bought, so it stays in your library. Sharing it would give away somebody else’s work.',
+          })
+        }
+      }
     }
 
     const book = await Book.findOneAndUpdate(

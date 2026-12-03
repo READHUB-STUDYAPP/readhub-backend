@@ -7,6 +7,10 @@ import {
   adminListPlans,
   adminListSubscriptions,
   adminReconcileNow,
+  adminGetYearlyDiscount,
+  adminOfferYearly,
+  adminRepricePlan,
+  adminSetYearlyDiscount,
   adminRetryPlanSetup,
   adminSetFeatureGate,
   adminGetBillingSwitch,
@@ -197,6 +201,29 @@ router.get('/billing/plans', adminListPlans)
 router.post('/billing/plans', requireCapability('billing.plans'), adminCreatePlan)
 router.patch('/billing/plans/:planId', requireCapability('billing.plans'), adminUpdatePlan)
 router.post('/billing/plans/:planId/retry-setup', requireCapability('billing.plans'), adminRetryPlanSetup)
+/*
+  Changing what a plan costs.
+
+  Its own route rather than a field on the update, because it is not an edit:
+  it archives one plan and creates another carrying everything but the price.
+  A PATCH that quietly replaced the row underneath the caller would be the
+  kind of surprise this codebase keeps out of the money paths.
+*/
+router.post('/billing/plans/:planId/reprice', requireCapability('billing.plans'), adminRepricePlan)
+
+/*
+  Paying for a year at once.
+
+  The discount is one number for the whole catalogue, like the commission
+  rate: a figure typed separately onto each yearly plan drifts until no two
+  tiers agree and nobody can say what the offer is. Offering a tier as a year
+  then derives the price from it on the server -- the caller never sends an
+  amount, so the saving a screen advertises cannot differ from the one the
+  card is charged.
+*/
+router.get('/billing/yearly-discount', requireCapability('billing.plans'), adminGetYearlyDiscount)
+router.patch('/billing/yearly-discount', requireCapability('billing.plans'), adminSetYearlyDiscount)
+router.post('/billing/plans/:planId/offer-yearly', requireCapability('billing.plans'), adminOfferYearly)
 router.delete('/billing/plans/:planId', requireCapability('billing.plans'), adminArchivePlan)
 
 router.get('/billing/features', adminListFeatures)

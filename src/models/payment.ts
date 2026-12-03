@@ -1,7 +1,7 @@
 import mongoose, { Schema, Document, Model, Types } from 'mongoose'
 
 import { type CurrencyCode, SUPPORTED_CURRENCIES } from './money.js'
-import type { PayerType } from './paymentIntent.js'
+import type { PayerType, PaymentPurpose } from './paymentIntent.js'
 
 /**
  * One movement of money, keyed on the provider's transaction id.
@@ -35,7 +35,12 @@ export interface IPayment extends Document {
   kind: PaymentKind
   subjectType: PayerType
   subject: Types.ObjectId
-  plan: Types.ObjectId
+  /** What this paid for. See `PaymentPurpose` on the intent. */
+  purpose: PaymentPurpose
+  /** Absent on a book purchase. */
+  plan?: Types.ObjectId
+  /** Absent on a subscription. */
+  book?: Types.ObjectId
   subscription?: Types.ObjectId
   /** The checkout this came from. Only ever set on an initial payment. */
   intent?: Types.ObjectId
@@ -56,7 +61,20 @@ const paymentSchema = new Schema<IPayment>(
     kind: { type: String, required: true, enum: ['initial', 'renewal'] },
     subjectType: { type: String, required: true, enum: ['user', 'community'] },
     subject: { type: Schema.Types.ObjectId, required: true },
-    plan: { type: Schema.Types.ObjectId, ref: 'Plan', required: true },
+    purpose: {
+      type: String,
+      required: true,
+      enum: ['subscription', 'book'],
+      default: 'subscription',
+    },
+    /*
+      No longer required, and that is the one risky part of this change: a row
+      with neither a plan nor a book would settle into nothing. The guards that
+      stop it are at both ends -- nothing creates a payment without one, and
+      `applyPayment` refuses a row whose purpose does not match what it holds.
+    */
+    plan: { type: Schema.Types.ObjectId, ref: 'Plan' },
+    book: { type: Schema.Types.ObjectId, ref: 'Book', index: true },
     subscription: { type: Schema.Types.ObjectId, ref: 'Subscription' },
     intent: { type: Schema.Types.ObjectId, ref: 'PaymentIntent' },
     amountMinor: { type: Number, required: true, min: 1 },
