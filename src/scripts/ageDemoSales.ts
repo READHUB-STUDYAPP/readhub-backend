@@ -1,0 +1,156 @@
+import 'dotenv/config'
+import mongoose from 'mongoose'
+
+import AuthorProfile from '../models/authorProfile.js'
+import BookSale from '../models/bookSale.js'
+import User from '../models/User.js'
+import { CLEARING_DAYS } from '../services/authorWallet.js'
+
+/**
+ * Moves a demo author's sales back past the clearing window, so the payout
+ * queue can be exercised without waiting a week.
+ *
+ * This exists because the seven-day wait is deliberate and correct, and the
+ * only way to test what happens after it is either to wait or to move the
+ * clock. Waiting is right for real money and useless for a staging check.
+ *
+ * It is dangerous by nature -- ageing a sale is exactly how money becomes
+ * withdrawable early -- so the blast radius is bounded in three ways, and all
+ * three have to hold:
+ *
+ *   It refuses to run against production, by name. Not a convention, a check.
+ *   It touches only sales whose author signed up as `demo.*@readhub.study`,
+ *   which is the seeded demo set and nobody real.
+ *   It reports and changes nothing unless told `--apply`, like every other
+ *   script here.
+ *
+ * `--undo` puts the dates back where it found them, because a sale's `soldAt`
+ * is the basis of an author's statement and a test should not leave one
+ * permanently claiming to have happened in the past.
+ *
+ * Usage:
+ *   node dist/scripts/ageDemoSales.js              # report, change nothing
+ *   node dist/scripts/ageDemoSales.js --apply
+ *   node dist/scripts/ageDemoSales.js --undo --apply
+ */
+
+/** Only these accounts. The seeded demo authors and nobody else. */
+const DEMO_EMAIL = /^demo\.[a-z]+@readhub\.study$/i
+
+/** Stamped onto anything moved, so `--undo` finds exactly what this made. */
+const MARKER = 'agedForStagingTest'
+
+function refuseOnProduction(): void {
+  const uri = process.env.MONGO_URI ?? process.env.MONGODB_URI ?? ''
+  const looksProduction =
+    process.env.NODE_ENV === 'production' ||
+    /prod/i.test(uri) ||
+    /prod/i.test(process.env.APP_ENV ?? '')
+
+  if (looksProduction) {
+    console.error(
+      '[age] refusing: this looks like production. Ageing a sale makes money withdrawable early, which is the one thing the clearing window exists to prevent.',
+    )
+    process.exit(1)
+  }
+}
+
+async function main(): Promise<void> {
+  refuseOnProduction()
+
+  const apply = process.argv.includes('--apply')
+  const undo = process.argv.includes('--undo')
+
+  const uri = process.env.MONGO_URI ?? process.env.MONGODB_URI
+  if (!uri) {
+    console.error('[age] no MONGO_URI')
+    process.exit(1)
+  }
+  await mongoose.connect(uri)
+  console.log(`[age] connected${apply ? '' : '  (dry run -- nothing will change)'}`)
+
+  const demoUsers = await User.find({ email: { $regex: DEMO_EMAIL } }).select('_id email').lean()
+  if (demoUsers.length === 0) {
+    console.log('[age] no demo accounts found. Nothing to do.')
+    await mongoose.disconnect()
+    return
+  }
+  console.log(`[age] demo accounts: ${demoUsers.map((u) => u.email).join(', ')}`)
+
+  const ids = demoUsers.map((u) => u._id)
+
+  if (undo) {
+    const moved = await BookSale.find({ author: { $in: ids }, [MARKER]: { $exists: true } }).lean()
+    console.log(`[age] ${moved.length} sale(s) to put back`)
+    if (!apply) {
+      console.log('[age] dry run. Re-run with --undo --apply.')
+      await mongoose.disconnect()
+      return
+    }
+    for (const sale of moved) {
+      const original = (sale as unknown as Record<string, Date>)[MARKER]
+      await BookSale.updateOne(
+        { _id: sale._id },
+        { $set: { soldAt: original }, $unset: { [MARKER]: '' } },
+      )
+      console.log(`[age] put back "${sale.bookTitle}" to ${original.toISOString()}`)
+    }
+    await mongoose.disconnect()
+    return
+  }
+
+  /*
+    One day past the window, not a year. Far enough that the sale has cleared,
+    close enough that the dates on the statement still look like something
+    that could have happened.
+  */
+  const target = new Date(Date.now() - (CLEARING_DAYS + 1) * 86_400_000)
+
+  const sales = await BookSale.find({
+    author: { $in: ids },
+    soldAt: { $gt: target },
+    [MARKER]: { $exists: false },
+  }).lean()
+
+  console.log(`[age] ${sales.length} sale(s) inside the clearing window`)
+  for (const sale of sales) {
+    console.log(
+      `  "${sale.bookTitle}"  ${sale.soldAt.toISOString()} -> ${target.toISOString()}  (${sale.authorEarningsMinor / 100} ${sale.currency})`,
+    )
+  }
+
+  if (!apply) {
+    console.log('[age] dry run. Re-run with --apply.')
+    await mongoose.disconnect()
+    return
+  }
+
+  for (const sale of sales) {
+    await BookSale.updateOne(
+      { _id: sale._id },
+      // The original date is kept on the row, so `--undo` restores the truth
+      // rather than guessing at it.
+      { $set: { soldAt: target, [MARKER]: sale.soldAt } },
+    )
+  }
+  console.log(`[age] moved ${sales.length} sale(s) past the ${CLEARING_DAYS}-day window`)
+
+  /* What the author will now see, so the operator can check it took. */
+  for (const user of demoUsers) {
+    const profile = await AuthorProfile.findOne({ user: user._id }).select('penName').lean()
+    const total = await BookSale.aggregate([
+      { $match: { author: user._id } },
+      { $group: { _id: null, total: { $sum: '$authorEarningsMinor' } } },
+    ])
+    if (total[0]?.total) {
+      console.log(`[age] ${profile?.penName ?? user.email}: ${total[0].total / 100} earned`)
+    }
+  }
+
+  await mongoose.disconnect()
+}
+
+main().catch((error) => {
+  console.error('[age] failed', error)
+  process.exit(1)
+})
