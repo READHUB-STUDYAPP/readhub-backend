@@ -30,7 +30,15 @@ import User from '../models/User.js'
 
 /** Keys whose values never belong in a log, whatever they are nested inside. */
 const SECRET_KEYS =
-  /pass(word|phrase)?|token|secret|authorization|cookie|otp|pin|cvv|card|^key$|apikey|hash|signature/i
+  /*
+    `account`, `iban`, `nuban` and `bank` were added when bank details arrived.
+    The withdrawal entry already avoided the account number by remembering to
+    -- this is the guard doing it instead, so the next caller does not have
+    to. The realistic way one gets in is free text: an administrator pasting
+    "wrong account, should be 0123456789" into a rejection note, which lands
+    in a never-expiring money row that anybody with `audit.read` can read.
+  */
+  /pass(word|phrase)?|token|secret|authorization|cookie|otp|pin|cvv|card|^key$|apikey|hash|signature|account(number|no)?|iban|nuban|bank(account)?/i
 
 /** Values longer than this are truncated: metadata is a note, not a payload. */
 const MAX_VALUE = 300
@@ -253,6 +261,19 @@ export async function auditAnonymous(
  */
 export const AUDIT_ACTIONS: { action: string; category: AuditCategory; label: string }[] = [
   // Privileged
+  /*
+    Payouts, in the catalogue because the audit screen builds its filter from
+    this array. An action missing from it is one nobody can search for --
+    which, as the note on the array says, is precisely the one somebody will
+    be looking for.
+  */
+  { action: 'withdrawal.requested', category: 'money', label: 'Withdrawal requested' },
+  { action: 'withdrawal.cancelled', category: 'money', label: 'Withdrawal cancelled' },
+  { action: 'withdrawal.approved', category: 'money', label: 'Withdrawal approved' },
+  { action: 'withdrawal.paid', category: 'money', label: 'Withdrawal paid' },
+  { action: 'withdrawal.rejected', category: 'money', label: 'Withdrawal rejected' },
+  { action: 'withdrawal.failed', category: 'money', label: 'Withdrawal failed' },
+  { action: 'withdrawal.mandate.viewed', category: 'privileged', label: 'Bank mandate viewed' },
   { action: 'plan.created', category: 'privileged', label: 'Plan created' },
   { action: 'plan.updated', category: 'privileged', label: 'Plan updated' },
   { action: 'plan.archived', category: 'privileged', label: 'Plan archived' },
