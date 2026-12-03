@@ -21,7 +21,13 @@ import {
   submitKyc,
   myKycStatus,
 } from '../controllers/kyc.controller.js'
+import {
+  getEarnings,
+  getWallet,
+  requestWithdrawal,
+} from '../controllers/wallet.controller.js'
 import { authenticate } from '../middlewares/auth.middleware.js'
+import { billingLimiter } from '../middlewares/rateLimit.js'
 import { requireAdmin, requireCapability } from '../middlewares/rbac.js'
 
 const router = express.Router()
@@ -55,6 +61,18 @@ router.post('/me/kyc', submitKyc)
 /** Where the author stands, including why they were turned down. */
 router.get('/me/kyc', myKycStatus)
 router.get('/me/dashboard', getAuthorDashboard)
+
+/*
+  The wallet.
+
+  Read freely; asking for money is rate limited like every other route that
+  commits us to something. A withdrawal request is cheap for the author and
+  expensive for us -- it is a row a person has to act on, and a loop of them
+  is a queue nobody can clear.
+*/
+router.get('/me/wallet', getWallet)
+router.get('/me/earnings', getEarnings)
+router.post('/me/withdrawals', billingLimiter, requestWithdrawal)
 
 /**
  * @swagger

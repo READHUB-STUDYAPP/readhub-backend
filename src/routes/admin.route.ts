@@ -35,6 +35,10 @@ import {
   listAuditLog,
 } from '../controllers/auditAdmin.controller.js'
 import { authenticate } from '../middlewares/auth.middleware.js'
+import {
+  adminDecideWithdrawal,
+  adminListWithdrawals,
+} from '../controllers/wallet.controller.js'
 import { requireAdmin, requireCapability } from '../middlewares/rbac.js'
 import {
   getMe,
@@ -296,6 +300,21 @@ router.get('/books/listings', adminListBookListings)
 router.post('/books/listings/:bookId/decision', adminDecideBookListing)
 /* Withdraws an approved listing. Copies already in readers' libraries stay. */
 router.post('/books/listings/:bookId/delist', adminDelistBook)
+
+/*
+  Paying authors.
+
+  Behind `commission.manage` rather than a capability of its own: both answer
+  the same question -- what does somebody outside this company receive -- and
+  splitting them would mean an administrator who sets the rate cannot see what
+  it produced.
+*/
+router.get('/withdrawals', requireCapability('commission.manage'), adminListWithdrawals)
+router.post(
+  '/withdrawals/:withdrawalId/decision',
+  requireCapability('commission.manage'),
+  adminDecideWithdrawal,
+)
 
 router.get('/commission', requireCapability('commission.manage'), adminGetCommission)
 router.patch('/commission', requireCapability('commission.manage'), adminSetCommission)
