@@ -3,6 +3,7 @@ import type { Types } from 'mongoose'
 import FeatureSetting, {
   FEATURE_AUDIENCE,
   FEATURE_KEYS,
+  FEATURE_KIND,
   type FeatureKey,
 } from '../../models/feature.js'
 import Plan, { allowanceOf, audienceFor, type PlanAudience } from '../../models/plan.js'
@@ -210,13 +211,37 @@ export async function allowancesFor(
  */
 export async function entitlementsFor(
   context: EntitlementContext,
-): Promise<Record<FeatureKey, boolean>> {
+): Promise<Partial<Record<FeatureKey, boolean>>> {
   const limits = await allowancesFor(context)
+  const audience = audienceFor(context.subjectType)
 
-  const answer = {} as Record<FeatureKey, boolean>
+  const answer: Partial<Record<FeatureKey, boolean>> = {}
   for (const key of FEATURE_KEYS) {
+    /*
+      Only the keys that belong to this subject.
+
+      Every key used to be answered for everybody, which was harmless while
+      only readers asked. A community now asks too, and four of the seven are
+      a reader's -- so the answer claimed a community had offline downloads
+      and did not have advanced buddy matching, which are not statements about
+      a community at all. A false claim is worse than a missing key: a client
+      can see a key is absent, and cannot see that a `false` is meaningless.
+    */
+    if (FEATURE_AUDIENCE[key] !== audience) continue
+
     const limit = limits[key]
-    answer[key] = limit === null || limit > 0
+    /*
+      The same question `may` asks, including the part that makes it generous.
+
+      `may` returns true for a gated switch that no plan on sale includes,
+      because that is a removal rather than a paywall. Reading the allowance
+      alone skips that, so this map said `false` for a feature the server was
+      still granting -- and a client that hides a control on this boolean
+      would have taken away something nobody had decided to charge for. The
+      map and the gate have to answer alike or one of them is lying.
+    */
+    answer[key] =
+      FEATURE_KIND[key] === 'switch' ? await may(context, key) : limit === null || limit > 0
   }
   return answer
 }
@@ -232,6 +257,18 @@ export async function entitlementsFor(
 export async function clientLimitsFor(
   context: EntitlementContext,
 ): Promise<{ offlineBooks: number | null }> {
+  /*
+    A reader's limits. A community does not keep books on a phone.
+
+    Answering this for a community was harmless only by accident: offline
+    downloads ship ungated, so it came back `null`. The day somebody gates it,
+    every community answer would have said `offlineBooks: 0` -- and this is by
+    its own description a number the client is trusted to honour, so a client
+    reading the community's answer would stop letting anybody download
+    anything. Loaded guns are worth unloading before they are pointed.
+  */
+  if (context.subjectType !== 'user') return { offlineBooks: null }
+
   // null means no ceiling, which is also what an ungated feature returns.
   return { offlineBooks: await allowanceFor(context, 'reader.offlineDownloads') }
 }

@@ -1,11 +1,14 @@
 import type { Request, Response } from 'express'
+import { isValidObjectId } from 'mongoose'
 
 import PaymentIntent from '../models/paymentIntent.js'
 import User from '../models/User.js'
 import Plan, { type PlanAudience } from '../models/plan.js'
+import Community from '../models/community.js'
 import CommunityMember from '../models/communityMember.js'
 import { resolveByReference, startCheckout } from '../services/billing/checkout.js'
 import {
+  allowanceFor,
   clientLimitsFor,
   entitlementsFor,
   subscriptionSummary,
@@ -146,7 +149,14 @@ export const beginCheckout = async (req: Request, res: Response) => {
       metadata: { txRef: started.txRef, reused: started.reused, payerType, subject },
     })
 
-    return res.json({ link: started.link, txRef: started.txRef, reused: started.reused })
+    return res.json({
+      link: started.link,
+      txRef: started.txRef,
+      reused: started.reused,
+      // Present only when the open checkout is for a different plan than the
+      // one just asked for. The client needs it to name the right plan.
+      ...(started.forPlanId ? { forPlanId: started.forPlanId } : {}),
+    })
   } catch (error) {
     return serverError(res, 'request failed', error)
   }
@@ -393,12 +403,83 @@ export const myBilling = async (req: Request, res: Response) => {
   try {
     if (!req.user?.id) return res.status(401).json({ message: 'Unauthorized' })
 
-    const context = { subjectType: 'user' as const, subject: req.user.id }
+    /*
+      Whose billing is being asked about.
+
+      This only ever answered for the caller, which left the community half of
+      the system unreadable: `beginCheckout` and `cancelMySubscription` both
+      take a community, the gates weigh three features against one, and
+      nothing could tell a client whether a community was subscribed, on what,
+      or until when. A screen that cannot read a standing cannot offer to fix
+      it, which is why the community pages had no offer on them at all.
+
+      Membership is the gate, not ownership. Being refused a reading group is
+      something any member can run into, and "this community is at its limit"
+      is the answer they need -- the difference ownership makes is whether
+      there is a button under it, and that is the client's to decide.
+    */
+    const payerType = param(req.query.payerType) || 'user'
+    if (!['user', 'community'].includes(payerType)) {
+      return res.status(400).json({ message: 'Unknown payer' })
+    }
+
+    let context = { subjectType: 'user' as 'user' | 'community', subject: req.user.id }
+    let communityRole: string | undefined
+
+    if (payerType === 'community') {
+      const communityId = param(req.query.communityId)
+      if (!isValidObjectId(communityId)) {
+        return res.status(400).json({ message: 'Invalid community id' })
+      }
+
+      const membership = await CommunityMember.findOne({
+        community: communityId,
+        user: req.user.id,
+      })
+        .select('role')
+        .lean()
+
+      /*
+        404 rather than 403, matching how the rest of the community API treats
+        a stranger: whether a community exists is not something to confirm to
+        somebody who is not in it.
+      */
+      if (!membership) return res.status(404).json({ message: 'Community not found' })
+
+      communityRole = membership.role
+      // The id as Mongo holds it, not as the caller spelled it. `isValidObjectId`
+      // accepts either case, and the client is asked to check this echo against
+      // what it sent -- so echoing their spelling back would have it reject its
+      // own answer the moment the two came from different places.
+      context = { subjectType: 'community', subject: String(membership.community) }
+    }
+
     const [summary, entitlements, clientLimits] = await Promise.all([
       subscriptionSummary(context),
       entitlementsFor(context),
       clientLimitsFor(context),
     ])
+
+    /*
+      The one number this endpoint exists to make sayable.
+
+      Without it a screen can describe a plan and still cannot answer "why can
+      we not start another group?" except by trying and reading the 402 --
+      which is exactly the state the endpoint was added to fix. The ceiling
+      and the count come from the same places the gate itself reads, so the
+      page says the number the refusal would say.
+
+      `null` for the ceiling means no limit, and the client has `atCapacity`
+      for the comparison, because `3 >= null` is true.
+    */
+    const usage =
+      context.subjectType === 'community'
+        ? {
+            groups: (await Community.findById(context.subject).select('groupCount').lean())
+              ?.groupCount ?? 0,
+            groupCeiling: await allowanceFor(context, 'communities.unlimitedGroups'),
+          }
+        : undefined
 
     /*
       `clientLimits` is the part the server cannot enforce.
@@ -407,7 +488,44 @@ export const myBilling = async (req: Request, res: Response) => {
       the other: everything in `entitlements` is already enforced here, and
       everything in `clientLimits` is a number the client is trusted to honour.
     */
-    return res.json({ subscription: summary, entitlements, clientLimits })
+    /*
+      A member may see the standing. Only the owner sees the money.
+
+      Membership is the right gate for "is this community at its limit?" --
+      any member can run into that and needs the answer. It is the wrong gate
+      for what the owner pays, whether their card is failing right now, and
+      whether they have cancelled without telling anybody. A community with an
+      open join policy admits a stranger instantly, and a minute later they
+      would have read all three.
+
+      So everyone gets the shape of it and the owner gets the rest. The rest
+      of the community API is stricter about less: the invite code is withheld
+      from anybody who cannot invite.
+    */
+    const isOwner = communityRole === 'owner'
+    const visibleSummary =
+      context.subjectType === 'community' && !isOwner
+        ? {
+            subscribed: summary.subscribed,
+            standing: summary.standing,
+            currentPeriodEnd: summary.currentPeriodEnd,
+          }
+        : summary
+
+    return res.json({
+      subscription: visibleSummary,
+      entitlements,
+      clientLimits,
+      /*
+        Echoed so a cached client answer cannot be mistaken for a different
+        subject's. The billing summary is cached per session on the web, and
+        one shape serving both the reader and every community they are in is
+        exactly the arrangement where the wrong standing gets shown.
+      */
+      subjectType: context.subjectType,
+      subjectId: String(context.subject),
+      ...(context.subjectType === 'community' ? { canManage: isOwner, usage } : {}),
+    })
   } catch (error) {
     return serverError(res, 'request failed', error)
   }
