@@ -9,7 +9,7 @@ import {
   myBilling,
 } from '../controllers/billing.controller.js'
 import { authenticate } from '../middlewares/auth.middleware.js'
-import { billingLimiter } from '../middlewares/rateLimit.js'
+import { billingLimiter, billingReadLimiter } from '../middlewares/rateLimit.js'
 
 const router = express.Router()
 
@@ -65,8 +65,22 @@ router.post('/checkout', billingLimiter, beginCheckout)
 router.get('/confirm', billingLimiter, confirmCheckout)
 router.post('/confirm', billingLimiter, confirmCheckout)
 
-/** The caller's own subscription and what it entitles them to. */
-router.get('/me', myBilling)
+/**
+ * A subscription and what it entitles its subject to.
+ *
+ * The caller's own by default. `?payerType=community&communityId=...` asks
+ * about a community instead, for any member of it -- the community features
+ * are weighed against the community, and a screen that cannot read that
+ * standing cannot offer to fix it. `canManage` says whether this particular
+ * member is the owner, which is who may actually buy or cancel.
+ *
+ * Rate limited, which it was not before. That mattered less when it only ever
+ * answered about the caller; it now takes a caller-chosen community id and
+ * does around ten reads per call. Its own limiter rather than the payment
+ * one: a screen asks this on load, and 12 a minute would 429 a reader for
+ * opening a few communities.
+ */
+router.get('/me', billingReadLimiter, myBilling)
 
 /**
  * Stopping a renewal.

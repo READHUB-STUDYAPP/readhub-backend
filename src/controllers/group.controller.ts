@@ -356,6 +356,10 @@ export const createGroup = async (req: Request, res: Response) => {
               ? 'Reading groups are part of a paid plan. Upgrade this community to start one.'
               : groupCeilingRefusal(ceiling, have),
             ceiling,
+            // Weighed against the community, so the offer belongs to the
+            // community -- and the client cannot work that out from the
+            // feature key alone.
+            { type: 'community', id: communityId },
           )
         }
       }

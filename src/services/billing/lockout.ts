@@ -1,5 +1,6 @@
 import type { NextFunction, Request, Response } from 'express'
 
+import CommunityMember from '../../models/communityMember.js'
 import ReadingGroup from '../../models/readingGroup.js'
 import Subscription from '../../models/subscription.js'
 import { allowanceFor } from './entitlements.js'
@@ -134,18 +135,57 @@ export async function refuseLockedGroup(
     */
     if (req.method === 'DELETE' && req.path === '/') return next()
 
-    const group = await ReadingGroup.findById(groupId).select('community').lean()
+    const group = await ReadingGroup.findById(groupId).select('community members').lean()
     if (!group?.community) return next()
+
+    /*
+      Refuse only somebody who is actually in the group.
+
+      This middleware is mounted on `/:groupId` ahead of every handler, and it
+      used to answer before any of them had checked who was asking -- so a 402
+      told any account at all that a particular group exists and is locked,
+      which `getGroup` goes out of its way not to say ("which groups exist is
+      not something a non-member needs to learn from us", and it answers 404).
+      Letting a stranger past hands them to that 404 instead, which is the
+      answer they should have had all along.
+    */
+    const inGroup = (group.members ?? []).some(
+      (member) => String(member.user) === String(req.user?.id),
+    )
+    if (!inGroup) return next()
 
     const locked = await lockedGroupsIn(String(group.community))
     if (!locked.has(groupId)) return next()
 
+    /*
+      Who can act on this, which is not always the person reading it.
+
+      A reading group takes members by invite code and never consults
+      `CommunityMember`, so a group can contain people who are not in the
+      community above it. Naming the community to one of them was two
+      mistakes at once: it handed out the id of a community that may be
+      hidden, and it pointed them at a plans page that answers 404 to
+      non-members -- turning a refusal into a wall, which is the opposite of
+      what carrying the subject was for.
+
+      So the subject travels only to somebody who could follow it, and
+      everybody else is told plainly that it is not their decision.
+    */
+    const inCommunity = await CommunityMember.exists({
+      community: group.community,
+      user: req.user?.id,
+    })
+
     res.status(402).json({
-      message:
-        'This group is locked because the community subscription lapsed. Nothing has been deleted — renew to open it again.',
+      message: inCommunity
+        ? 'This group is locked because the community subscription lapsed. Nothing has been deleted — renew to open it again.'
+        : 'This group is locked because the community that runs it has a lapsed subscription. Nothing has been deleted — it will open again when they renew.',
       feature: 'communities.unlimitedGroups',
       upgradeRequired: true,
       locked: true,
+      ...(inCommunity
+        ? { subjectType: 'community', subjectId: String(group.community) }
+        : {}),
     })
   } catch {
     /*

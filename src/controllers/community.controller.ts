@@ -5,6 +5,8 @@ import { isValidObjectId, Types } from 'mongoose'
 import Announcement from '../models/announcement.js'
 import Community, { INVITE_CODE_LENGTH } from '../models/community.js'
 // Aliased: this file already has a local `allowed` from requirePermission.
+import { audit } from '../services/audit.js'
+import { cancelFor } from '../services/billing/lifecycle.js'
 import {
   allowed as mayUse,
   atCapacity,
@@ -342,6 +344,8 @@ export const updateCommunity = async (req: Request, res: Response) => {
           res,
           'communities.customCover',
           'A custom cover is part of a paid plan. Nothing was saved -- try again without the cover, or upgrade the community.',
+          undefined,
+          { type: 'community', id: communityId },
         )
       }
     }
@@ -492,6 +496,38 @@ export const deleteCommunity = async (req: Request, res: Response) => {
       { community: communityId },
       { $unset: { community: '' } },
     )
+
+    /*
+      Stop the money before removing the only person who could stop it.
+
+      Deleting a community deletes its `CommunityMember` rows, and cancelling
+      a community plan is gated on finding an owner row. So a subscribed
+      community that got deleted could never be cancelled by anybody: the
+      owner got 403 for ever, there is no admin cancel, and Flutterwave went
+      on debiting until three renewals failed or the card expired. Nobody
+      noticed because nothing in the product shows a subscription whose
+      community no longer exists.
+
+      Ordered before the deletes and deliberately not fatal. A provider that
+      cannot be reached must not block somebody deleting their own community,
+      so the failure is recorded loudly and the delete proceeds -- the
+      subscription is then findable in the admin subscriptions list, which is
+      a better place to be stuck than invisible.
+    */
+    const stopped = await cancelFor({ subjectType: 'community', subject: communityId })
+    if (!stopped.ok && stopped.status !== 404) {
+      console.error('[community] could not cancel the plan before deleting', {
+        community: communityId,
+        status: stopped.status,
+        message: stopped.message,
+      })
+      await audit(req, {
+        category: 'money',
+        action: 'community.deleted.subscription.stuck',
+        target: { type: 'community', id: communityId, label: community.name },
+        metadata: { status: stopped.status, reason: stopped.message },
+      })
+    }
 
     const [members, announcements, challenges, participants, requests, activity] =
       await Promise.all([

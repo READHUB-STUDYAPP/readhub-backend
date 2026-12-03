@@ -86,11 +86,27 @@ export function refusePayment(
   feature: FeatureKey,
   message: string,
   limit?: number | null,
+  /**
+   * What the ceiling was weighed against, when that is not the caller.
+   *
+   * `feature` alone tells a client which plan to offer. It does not tell it
+   * who to offer the plan TO, and for the community features that is a
+   * different party entirely: `communities.unlimitedGroups` is weighed
+   * against the community, and only its owner can buy anything that lifts it.
+   * Without this the client had to guess, and the honest guess was `/plans`,
+   * which sells the reader a plan that changes nothing about the community
+   * they were just refused in.
+   *
+   * Omitted for the ordinary case, where the subject is the caller and saying
+   * so adds nothing.
+   */
+  subject?: { type: 'community'; id: string },
 ): Response {
   return res.status(402).json({
     message,
     feature,
     upgradeRequired: true,
     ...(limit === undefined ? {} : { limit }),
+    ...(subject ? { subjectType: subject.type, subjectId: String(subject.id) } : {}),
   })
 }
