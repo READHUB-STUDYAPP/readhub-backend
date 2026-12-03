@@ -7,7 +7,11 @@ import PaymentIntent, {
   INTENT_RANK,
   type IPaymentIntent,
   type PaymentIntentStatus,
+  type PaymentPurpose,
 } from '../../models/paymentIntent.js'
+import Book from '../../models/Books.js'
+import BookSale from '../../models/bookSale.js'
+import { currentCommissionBps, splitPrice } from '../../models/commissionSetting.js'
 import Plan from '../../models/plan.js'
 import Subscription from '../../models/subscription.js'
 import { linkFlutterwaveSubscription } from './lifecycle.js'
@@ -182,7 +186,9 @@ export async function applyVerifiedTransaction(
       kind: target.kind,
       subjectType: target.subjectType,
       subject: target.subject,
+      purpose: target.purpose,
       plan: target.planId,
+      book: target.bookId,
       subscription: target.subscriptionId,
       intent: intent?._id,
       amountMinor: paid,
@@ -245,7 +251,17 @@ interface Target {
   kind: 'initial' | 'renewal'
   subjectType: 'user' | 'community'
   subject: Types.ObjectId
-  planId: Types.ObjectId
+  /**
+   * What was bought, which decides what granting it means.
+   *
+   * Carried rather than worked out from whether `planId` or `bookId` is set,
+   * for the same reason the intent carries it: a reader that re-derives the
+   * answer is a reader that can get it wrong, and getting it wrong here means
+   * settling a book purchase as a subscription.
+   */
+  purpose: PaymentPurpose
+  planId?: Types.ObjectId
+  bookId?: Types.ObjectId
   subscriptionId?: Types.ObjectId
   suspicious?: boolean
   previousPaidAt?: Date
@@ -264,9 +280,29 @@ async function targetFromIntent(
     return { reason: `Paid ${paid}, expected ${intent.expectedAmountMinor}` }
   }
 
+  /*
+    A book is bought outright, so none of the subscription reasoning below
+    applies to it. There is no renewal to recognise, no running subscription
+    to extend, and no "they paid twice in quick succession" to be suspicious
+    of -- somebody buying two books in a minute is a good day, not a fault.
+  */
+  if (intent.purpose === 'book') {
+    if (!intent.book) return { reason: 'A book purchase with no book on it' }
+    return {
+      kind: 'initial',
+      subjectType: intent.payerType,
+      subject: intent.subject,
+      purpose: 'book',
+      bookId: intent.book,
+    }
+  }
+
+  if (!intent.plan) return { reason: 'A subscription payment with no plan on it' }
+
   const previous = await Payment.find({
     subjectType: intent.payerType,
     subject: intent.subject,
+    purpose: 'subscription',
   })
     .sort({ paidAt: -1 })
     .limit(1)
@@ -288,6 +324,7 @@ async function targetFromIntent(
     kind: last ? 'renewal' : 'initial',
     subjectType: intent.payerType,
     subject: intent.subject,
+    purpose: 'subscription',
     planId: intent.plan,
     subscriptionId: subscription?._id,
     suspicious: Boolean(last && Date.now() - last.paidAt.getTime() < SUSPICIOUS_GAP_MS),
@@ -302,13 +339,22 @@ async function targetFromCustomer(
   const email = transaction.customer?.email
   if (!email) return { reason: 'No reference and no customer to match on' }
 
-  const previous = await Payment.find({ customerEmail: email })
+  /*
+    Subscription payments only.
+
+    This path exists for a renewal Flutterwave charged under a reference we
+    never issued, and it works by finding what that customer last paid for. A
+    book purchase is not something that renews, so matching one here would
+    read an unexplained charge as a second copy of a book somebody bought once
+    -- granting it again and recording a sale that nobody made.
+  */
+  const previous = await Payment.find({ customerEmail: email, purpose: 'subscription' })
     .sort({ paidAt: -1 })
     .limit(1)
     .lean()
 
   const last = previous[0]
-  if (!last) return { reason: `No earlier payment from ${email} to attach this to` }
+  if (!last) return { reason: `No earlier subscription payment from ${email} to attach this to` }
 
   const subscription = await Subscription.findOne({
     subjectType: last.subjectType,
@@ -322,6 +368,7 @@ async function targetFromCustomer(
     kind: 'renewal',
     subjectType: last.subjectType,
     subject: last.subject,
+    purpose: 'subscription',
     planId: last.plan,
     subscriptionId: subscription?._id,
     suspicious: Date.now() - last.paidAt.getTime() < SUSPICIOUS_GAP_MS,
@@ -330,6 +377,113 @@ async function targetFromCustomer(
 }
 
 /* ------------------------------------------------------------- granting */
+
+/**
+ * Turns a recorded payment into a book somebody owns.
+ *
+ * Three things have to happen together and exactly once: the sale is written
+ * with the terms it was sold on, the reader gets their copy, and the payment
+ * is marked as applied so no later sweep does any of it again.
+ *
+ * The sale row is the record of what the author is owed, so the commission is
+ * read once, here, and frozen onto it. Raising the rate next quarter must not
+ * restate what somebody earned last quarter -- their statement would stop
+ * matching what they were paid, and nothing would be left saying what the
+ * terms actually were.
+ *
+ * Idempotence rests on the unique index over `{ book, buyer }`, not on
+ * checking first and writing after. Webhooks arrive twice and the sweep runs
+ * beside them, so a check-then-write is a race with real money in it; a
+ * duplicate key is the database refusing, which no amount of concurrency can
+ * talk its way past.
+ */
+async function applyBookPayment(payment: IPayment): Promise<void> {
+  if (!payment.book) {
+    console.error('[billing] a book payment with no book; cannot grant', {
+      payment: String(payment._id),
+    })
+    return
+  }
+
+  const book = await Book.findById(payment.book).lean()
+  if (!book) {
+    console.error('[billing] book payment for a book that is gone', {
+      payment: String(payment._id),
+      book: String(payment.book),
+    })
+    return
+  }
+
+  const rateBps = await currentCommissionBps()
+  const split = splitPrice(book.priceMinor ?? payment.amountMinor, rateBps)
+
+  try {
+    await BookSale.create({
+      book: book._id,
+      // Snapshotted: a title can be edited, a receipt cannot.
+      bookTitle: book.title,
+      authorProfile: book.authorProfile,
+      author: book.uploadedBy,
+      buyer: payment.subject,
+      priceMinor: split.priceMinor,
+      currency: payment.currency,
+      commissionBps: split.commissionBps,
+      commissionMinor: split.commissionMinor,
+      authorEarningsMinor: split.authorEarningsMinor,
+      payment: payment._id,
+      soldAt: new Date(),
+    })
+  } catch (error) {
+    /*
+      Already sold to this buyer. Not an error and not a second charge: a
+      webhook and the sweep both arriving is the ordinary case, and the index
+      is what makes them agree. Falls through so the copy and the payment are
+      still settled, because the first attempt may have stopped here.
+    */
+    if ((error as { code?: number })?.code !== 11000) throw error
+  }
+
+  /*
+    Their copy. The same shape Explore makes for a free book -- a row of their
+    own carrying `sourceBookId` back to the original -- so everything that
+    already understands a library understands a bought book too, and the
+    review gate, which looks for exactly this, needs nothing added to it.
+  */
+  const existingCopy = await Book.findOne({
+    uploadedBy: payment.subject,
+    sourceBookId: book._id,
+  })
+    .select('_id')
+    .lean()
+
+  if (!existingCopy) {
+    await Book.create({
+      title: book.title,
+      coverImageUrl: book.coverImageUrl,
+      fileUrl: book.fileUrl,
+      pages: book.pages,
+      uploadedBy: payment.subject,
+      sourceBookId: book._id,
+      /*
+        The copy is not a listing and must never look like one. Not public, no
+        price, no author profile -- the same shape Explore makes for a free
+        book. Anything more would put a bought book back on the shelf as a
+        free one, where `freeToAddFilter` would hand it to anybody.
+      */
+      isPublic: false,
+    })
+  }
+
+  payment.extendedTo = new Date()
+  await payment.save()
+
+  console.log('[billing] book sold', {
+    book: String(book._id),
+    buyer: String(payment.subject),
+    priceMinor: split.priceMinor,
+    commissionBps: split.commissionBps,
+  })
+}
 
 /**
  * Turns a recorded payment into time on a subscription.
@@ -341,6 +495,26 @@ async function targetFromCustomer(
  */
 export async function applyPayment(payment: IPayment): Promise<void> {
   if (payment.extendedTo) return
+
+  /*
+    A book is handed over once and never again.
+
+    Split on the purpose recorded on the row rather than on which field
+    happens to be filled in, so a payment that somehow carries both, or
+    neither, fails here instead of being granted as whichever one is checked
+    first.
+  */
+  if (payment.purpose === 'book') {
+    await applyBookPayment(payment)
+    return
+  }
+
+  if (!payment.plan) {
+    console.error('[billing] a subscription payment with no plan; cannot grant', {
+      payment: String(payment._id),
+    })
+    return
+  }
 
   const plan = await Plan.findById(payment.plan).lean()
   if (!plan) {

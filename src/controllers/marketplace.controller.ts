@@ -1,0 +1,236 @@
+import type { Request, Response } from 'express'
+import { isValidObjectId, Types } from 'mongoose'
+
+import AuthorProfile from '../models/authorProfile.js'
+import Book, { approvedListingFilter } from '../models/Books.js'
+import BookSale from '../models/bookSale.js'
+import User from '../models/User.js'
+import { acceptingPayments } from '../models/billingSwitch.js'
+import { audit } from '../services/audit.js'
+import { startBookCheckout } from '../services/billing/checkout.js'
+
+/**
+ * The shop.
+ *
+ * Everything here reads `approvedListingFilter` and nothing reads `isPublic`
+ * on its own. `isPublic` is a flag approval happens to raise, so a surface
+ * built on it alone shows books review turned down, books review has not seen
+ * yet, and books that were withdrawn -- which is how an unapproved manuscript
+ * ends up on sale.
+ */
+
+const PAGE_MAX = 50
+const PAGE_DEFAULT = 20
+
+const param = (value: unknown): string => (Array.isArray(value) ? value[0] : String(value ?? ''))
+
+/** The listing fields a shopper may see. An allowlist, not an omission list. */
+const LISTING_FIELDS =
+  'title coverImageUrl synopsis genre language readingLevel priceMinor currency ratingSum ratingCount authorProfile uploadedBy'
+
+type ListingRow = {
+  _id: Types.ObjectId
+  title: string
+  coverImageUrl?: string
+  synopsis?: string
+  genre?: string
+  language?: string
+  readingLevel?: string
+  priceMinor?: number
+  currency?: string
+  ratingSum?: number
+  ratingCount?: number
+  authorProfile?: Types.ObjectId
+  uploadedBy?: Types.ObjectId
+}
+
+/**
+ * One listing, shaped for a shop front.
+ *
+ * `ratingAverage` is computed here rather than sent as a sum and a count for
+ * a browser to divide. Two screens dividing the same pair is two chances to
+ * round it differently, and a rating that disagrees with itself between the
+ * grid and the book page reads as a bug in the shop.
+ */
+function shape(
+  book: ListingRow,
+  author: { _id: Types.ObjectId; penName: string; photoUrl?: string; bio?: string } | undefined,
+  owned: boolean,
+) {
+  const count = book.ratingCount ?? 0
+  return {
+    _id: book._id,
+    title: book.title,
+    coverUrl: book.coverImageUrl,
+    synopsis: book.synopsis,
+    genre: book.genre,
+    language: book.language,
+    readingLevel: book.readingLevel,
+    priceMinor: book.priceMinor,
+    currency: book.currency,
+    ratingAverage: count ? (book.ratingSum ?? 0) / count : null,
+    ratingCount: count,
+    author: author
+      ? { _id: author._id, penName: author.penName, photoUrl: author.photoUrl, bio: author.bio }
+      : null,
+    owned,
+  }
+}
+
+/** Books on sale, newest first within whatever was asked for. */
+export const listMarketplaceBooks = async (req: Request, res: Response) => {
+  try {
+    if (!req.user?.id) return res.status(401).json({ message: 'Unauthorized' })
+
+    const q = param(req.query.q).trim()
+    const genre = param(req.query.genre).trim()
+    const skip = Math.max(0, Number(req.query.skip) || 0)
+    const limit = Math.min(PAGE_MAX, Math.max(1, Number(req.query.limit) || PAGE_DEFAULT))
+
+    const filter: Record<string, unknown> = { ...approvedListingFilter }
+    if (genre && genre !== 'all') filter.genre = genre
+    if (q) {
+      /*
+        Escaped before it reaches a regular expression. An unescaped search box
+        is a way to hand the database a pattern that scans the whole
+        collection, and `.` alone would match every title there is.
+      */
+      const safe = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      filter.title = { $regex: safe, $options: 'i' }
+    }
+
+    const [books, total] = await Promise.all([
+      Book.find(filter).select(LISTING_FIELDS).sort({ listedAt: -1 }).skip(skip).limit(limit).lean(),
+      Book.countDocuments(filter),
+    ])
+
+    const rows = books as unknown as ListingRow[]
+
+    /*
+      Authors and ownership in one round trip each, rather than per row. A
+      shop front is the page most likely to be opened by everybody at once,
+      and a query per book is how it stops loading on the day it matters.
+    */
+    const authorIds = rows
+      .map((book) => book.authorProfile)
+      .filter((id): id is Types.ObjectId => Boolean(id))
+
+    const authors = await AuthorProfile.find({ _id: { $in: authorIds } })
+      .select('penName photoUrl')
+      .lean()
+    const authorById = new Map(authors.map((author) => [String(author._id), author]))
+
+    const sales = await BookSale.find({
+      buyer: req.user.id,
+      book: { $in: rows.map((book) => book._id) },
+    })
+      .select('book')
+      .lean()
+    const ownedIds = new Set(sales.map((sale) => String(sale.book)))
+
+    return res.json({
+      books: rows.map((book) =>
+        shape(
+          book,
+          authorById.get(String(book.authorProfile)) as never,
+          ownedIds.has(String(book._id)),
+        ),
+      ),
+      total,
+    })
+  } catch (error) {
+    return res.status(500).json({ message: (error as Error).message })
+  }
+}
+
+/** One listing, with enough about the author to decide to buy. */
+export const getMarketplaceBook = async (req: Request, res: Response) => {
+  try {
+    if (!req.user?.id) return res.status(401).json({ message: 'Unauthorized' })
+
+    const bookId = param(req.params.bookId)
+    if (!isValidObjectId(bookId)) return res.status(404).json({ message: 'Book not found' })
+
+    const book = await Book.findOne({ _id: bookId, ...approvedListingFilter })
+      .select(LISTING_FIELDS)
+      .lean()
+    if (!book) return res.status(404).json({ message: 'Book not found' })
+
+    const row = book as unknown as ListingRow
+
+    const [author, owned] = await Promise.all([
+      row.authorProfile
+        ? AuthorProfile.findById(row.authorProfile).select('penName photoUrl bio').lean()
+        : null,
+      BookSale.exists({ book: row._id, buyer: req.user.id }),
+    ])
+
+    return res.json({
+      ...shape(row, author as never, Boolean(owned)),
+      reviewCount: row.ratingCount ?? 0,
+    })
+  } catch (error) {
+    return res.status(500).json({ message: (error as Error).message })
+  }
+}
+
+/** Opens a checkout for one book. */
+export const buyMarketplaceBook = async (req: Request, res: Response) => {
+  try {
+    if (!req.user?.id) return res.status(401).json({ message: 'Unauthorized' })
+
+    /*
+      The switch first, before anything costs anything. Stopping payments has
+      to stop them everywhere, and a shop that kept selling while
+      subscriptions were paused would be the obvious place for that to go
+      unnoticed.
+    */
+    const switchState = await acceptingPayments()
+    if (!switchState.on) {
+      return res.status(503).json({
+        message:
+          switchState.message ||
+          'Payments are paused at the moment. Nothing has been charged -- please try again shortly.',
+        paused: true,
+      })
+    }
+
+    const bookId = param(req.params.bookId)
+    if (!isValidObjectId(bookId)) return res.status(404).json({ message: 'That book is not for sale' })
+
+    const user = await User.findById(req.user.id).select('email username').lean()
+    if (!user?.email) {
+      return res.status(400).json({ message: 'Your account needs an email address first' })
+    }
+
+    const started = await startBookCheckout({
+      bookId,
+      buyer: req.user.id,
+      customerEmail: user.email,
+      customerName: user.username,
+    })
+
+    if (!started.ok) {
+      return res.status(started.status).json({
+        message: started.message,
+        ...('owned' in started && started.owned ? { owned: true } : {}),
+      })
+    }
+
+    /*
+      Recorded even when an open session is handed back, so five taps leave
+      five entries and one charge. The entries are the evidence when somebody
+      is sure they were billed repeatedly.
+    */
+    await audit(req, {
+      category: 'money',
+      action: 'book.checkout.started',
+      target: { type: 'book', id: bookId },
+      metadata: { txRef: started.txRef, reused: started.reused },
+    })
+
+    return res.json({ link: started.link, txRef: started.txRef, reused: started.reused })
+  } catch (error) {
+    return res.status(500).json({ message: (error as Error).message })
+  }
+}

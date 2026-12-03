@@ -1,6 +1,9 @@
 import crypto from 'crypto'
 import { Types } from 'mongoose'
 
+import Book, { approvedListingFilter } from '../../models/Books.js'
+import { isSupportedCurrency } from '../../models/money.js'
+import BookSale from '../../models/bookSale.js'
 import Plan, { type PlanAudience } from '../../models/plan.js'
 import PaymentIntent, { type PayerType } from '../../models/paymentIntent.js'
 import { createCheckout, verifyByReference } from './flutterwave.js'
@@ -19,6 +22,20 @@ import { applyVerifiedTransaction } from './settle.js'
  * the same session, the same amount, until it is either settled or old enough
  * that reusing it would be stranger than starting again.
  */
+
+/**
+ * Where the browser is sent back to, which is not one place.
+ *
+ * It was always `/billing/return`, whose copy says a plan is active and
+ * everything it includes is available. Landing a book purchase there tells
+ * somebody something false about their own money -- and the screen cannot
+ * work out which it was on its own, because the provider's confirmation says
+ * only whether a reference succeeded.
+ */
+function returnUrl(purpose: 'subscription' | 'book'): string {
+  const base = (process.env.FRONTEND_URL ?? '').replace(/\/$/, '')
+  return purpose === 'book' ? `${base}/marketplace/return` : `${base}/billing/return`
+}
 
 /**
  * How long one checkout session is offered before a fresh one is started.
@@ -122,6 +139,7 @@ export async function startCheckout(input: {
   const existing = await PaymentIntent.findOne({
     payerType: input.payerType,
     subject: input.subject,
+    purpose: 'subscription',
     plan: plan._id,
     status: 'pending',
     expiresAt: { $gt: new Date() },
@@ -155,6 +173,14 @@ export async function startCheckout(input: {
     : await PaymentIntent.findOne({
         payerType: input.payerType,
         subject: input.subject,
+        /*
+          Subscriptions only. One open checkout per subject is the rule for a
+          plan, because a second plan for the same subject is the same
+          purchase made twice. Books are not: buying two books at once is an
+          ordinary afternoon, and without this a reader with a novel in their
+          basket would be handed that link when they tried to subscribe.
+        */
+        purpose: 'subscription',
         status: 'pending',
         expiresAt: { $gt: new Date() },
         checkoutLink: { $exists: true },
@@ -224,6 +250,7 @@ export async function startCheckout(input: {
     payerType: input.payerType,
     subject: new Types.ObjectId(input.subject),
     initiatedBy: new Types.ObjectId(input.initiatedBy),
+    purpose: 'subscription',
     plan: plan._id,
     expectedAmountMinor: plan.amountMinor,
     currency: plan.currency,
@@ -236,12 +263,13 @@ export async function startCheckout(input: {
     money: { amountMinor: plan.amountMinor, currency: plan.currency },
     customerEmail: input.customerEmail,
     customerName: input.customerName,
-    redirectUrl: `${(process.env.FRONTEND_URL ?? '').replace(/\/$/, '')}/billing/return`,
+    redirectUrl: returnUrl('subscription'),
     paymentPlanId: plan.flwPlanId,
     meta: {
       txRef,
       payerType: input.payerType,
       subject: String(input.subject),
+      purpose: 'subscription',
       planId: String(plan._id),
     },
   })
@@ -308,4 +336,138 @@ export async function resolveByReference(txRef: string): Promise<
     default:
       return { ok: true, status: 'rejected', reason: settled.reason }
   }
+}
+
+/**
+ * Opens a checkout for one book.
+ *
+ * Deliberately a sibling of `startCheckout` rather than a branch inside it.
+ * The two share a shape and almost none of their reasoning: a plan has an
+ * audience, a payer who may be a community, and a rule that one subject may
+ * only have one open checkout. A book has a price, a single buyer, and the
+ * opposite rule -- two books at once is an ordinary afternoon. Folding them
+ * together would mean a function whose every other line asks which it is.
+ */
+export async function startBookCheckout(input: {
+  bookId: string
+  buyer: string
+  customerEmail: string
+  customerName?: string
+}): Promise<StartResult | { ok: false; status: number; message: string; owned?: true }> {
+  const book = await Book.findOne({ _id: input.bookId, ...approvedListingFilter })
+    .select('title priceMinor currency')
+    .lean()
+
+  /*
+    404 for anything that is not an approved listing, which covers a book that
+    does not exist, one still in review, one that was turned down and one that
+    was withdrawn. Telling those apart would say more about a listing than its
+    author has agreed to make public.
+  */
+  if (!book) return { ok: false, status: 404, message: 'That book is not for sale' }
+
+  if (!Number.isInteger(book.priceMinor) || (book.priceMinor ?? 0) < 1) {
+    return { ok: false, status: 409, message: 'That book has no price to charge' }
+  }
+
+  /*
+    The currency is optional on a book and defaults to naira at the schema, so
+    a row written before the field existed carries nothing. Refused rather
+    than assumed: guessing a currency is guessing an amount, and the guess
+    would be frozen onto the sale and paid out on.
+  */
+  if (!isSupportedCurrency(book.currency)) {
+    return { ok: false, status: 409, message: 'That book has no currency set' }
+  }
+  const currency = book.currency
+
+  /*
+    Already bought, and the sale is the record.
+
+    Checked before anything is opened, because the alternative is taking
+    somebody's money for a second copy of a book they own -- which no refund
+    policy makes acceptable and no amount of client-side care prevents, since
+    the reader may simply have two tabs.
+  */
+  const owned = await BookSale.exists({ book: book._id, buyer: new Types.ObjectId(input.buyer) })
+  if (owned) {
+    return { ok: false, status: 409, message: 'This book is already in your library', owned: true }
+  }
+
+  /*
+    An attempt already in flight FOR THIS BOOK. Per book, not per buyer: a
+    reader buying two different books wants two sessions, and handing them the
+    other book's link would sell them the wrong thing.
+  */
+  const existing = await PaymentIntent.findOne({
+    purpose: 'book',
+    subject: new Types.ObjectId(input.buyer),
+    book: book._id,
+    status: 'pending',
+    expiresAt: { $gt: new Date() },
+  }).sort({ createdAt: -1 })
+
+  if (existing?.checkoutLink) {
+    return { ok: true, link: existing.checkoutLink, txRef: existing.txRef, reused: true }
+  }
+
+  const txRef = `rh_bk_${crypto.randomUUID()}`
+  const expiresAt = new Date(Date.now() + INTENT_TTL_MINUTES * 60_000)
+
+  /*
+    The price is frozen onto the intent, and the amount the provider reports is
+    checked against it before anything is granted. An author editing their
+    price while somebody is at the payment page must not change what that
+    person is handed.
+  */
+  const intent = await PaymentIntent.create({
+    txRef,
+    payerType: 'user',
+    purpose: 'book',
+    subject: new Types.ObjectId(input.buyer),
+    initiatedBy: new Types.ObjectId(input.buyer),
+    book: book._id,
+    expectedAmountMinor: book.priceMinor,
+    currency,
+    status: 'pending',
+    expiresAt,
+  })
+
+  const created = await createCheckout({
+    txRef,
+    money: { amountMinor: book.priceMinor as number, currency },
+    customerEmail: input.customerEmail,
+    customerName: input.customerName,
+    redirectUrl: returnUrl('book'),
+    /*
+      No `paymentPlanId`. That field is what makes Flutterwave enrol a
+      recurring subscription, and a book is bought once -- passing a plan here
+      would quietly start charging somebody every month for a novel.
+    */
+    meta: {
+      txRef,
+      purpose: 'book',
+      subject: String(input.buyer),
+      bookId: String(book._id),
+    },
+  })
+
+  if (!created.ok) {
+    if (created.kind === 'failed') {
+      await PaymentIntent.updateOne(
+        { _id: intent._id, status: 'pending' },
+        { $set: { status: 'abandoned', failureReason: created.message } },
+      )
+      return { ok: false, status: 502, message: 'The payment could not be started' }
+    }
+    return {
+      ok: false,
+      status: 504,
+      message: 'We could not reach the payment provider. Do not pay again -- check back shortly.',
+    }
+  }
+
+  await PaymentIntent.updateOne({ _id: intent._id }, { $set: { checkoutLink: created.data.link } })
+
+  return { ok: true, link: created.data.link, txRef, reused: false }
 }
