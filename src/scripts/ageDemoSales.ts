@@ -40,23 +40,45 @@ const DEMO_EMAIL = /^demo\.[a-z]+@readhub\.study$/i
 /** Stamped onto anything moved, so `--undo` finds exactly what this made. */
 const MARKER = 'agedForStagingTest'
 
-function refuseOnProduction(): void {
-  const uri = process.env.MONGO_URI ?? process.env.MONGODB_URI ?? ''
-  const looksProduction =
-    process.env.NODE_ENV === 'production' ||
-    /prod/i.test(uri) ||
-    /prod/i.test(process.env.APP_ENV ?? '')
+/**
+ * Runs only where staging can be positively identified.
+ *
+ * The first version asked whether this looked like production and keyed on
+ * `NODE_ENV === 'production'` among other things -- which is true on staging
+ * too, because `NODE_ENV` selects an optimised build and says nothing about
+ * which environment it is deployed to. So the guard refused everywhere and
+ * the script could not run at all.
+ *
+ * Inverted rather than corrected. Asking "is this production?" fails open the
+ * day a signal is missing or renamed; asking "can I prove this is staging?"
+ * fails closed, which is the direction a tool that makes money withdrawable
+ * early should fail in. An environment it cannot recognise is one it refuses.
+ */
+function requireStaging(): void {
+  const signals = [
+    process.env.APP_ENV,
+    process.env.FRONTEND_URL,
+    process.env.MONGO_URI,
+    process.env.MONGODB_URI,
+  ]
+    .filter(Boolean)
+    .join(' ')
 
-  if (looksProduction) {
+  if (/prod/i.test(process.env.APP_ENV ?? '')) {
+    console.error('[age] refusing: APP_ENV says production.')
+    process.exit(1)
+  }
+
+  if (!/staging/i.test(signals)) {
     console.error(
-      '[age] refusing: this looks like production. Ageing a sale makes money withdrawable early, which is the one thing the clearing window exists to prevent.',
+      '[age] refusing: nothing here says staging. Ageing a sale makes money withdrawable early, which is the one thing the clearing window exists to prevent, so this runs only where staging can be proved rather than merely assumed.',
     )
     process.exit(1)
   }
 }
 
 async function main(): Promise<void> {
-  refuseOnProduction()
+  requireStaging()
 
   const apply = process.argv.includes('--apply')
   const undo = process.argv.includes('--undo')
