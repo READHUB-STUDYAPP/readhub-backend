@@ -70,6 +70,20 @@ export interface IPlan extends Document {
    * a chain anybody can walk.
    */
   replaces?: Types.ObjectId
+  /**
+   * The monthly plan this is the yearly way to buy, when it is one.
+   *
+   * A year cannot be an option on the monthly plan, because Flutterwave bills
+   * a subscription against a plan whose amount and interval are both fixed --
+   * so paying yearly is a different plan, not a different choice on the same
+   * one. This is what keeps the pair recognisable as one product afterwards:
+   * without it the panel shows two unrelated rows that happen to share a name,
+   * and a buyer is offered the same tier twice with no sign they are the same
+   * thing.
+   */
+  yearlyOf?: Types.ObjectId
+  /** The discount in force when this yearly plan was made. FROZEN, like the price. */
+  yearlyDiscountBps?: number
   /** What a subscriber on this plan may reach, and how much of each. */
   entitlements: PlanEntitlement[]
   /**
@@ -103,6 +117,8 @@ const planSchema = new Schema<IPlan>(
     interval: { type: String, required: true, enum: ['monthly', 'quarterly', 'yearly'] },
     kind: { type: String, required: true, enum: ['free', 'paid'], default: 'paid' },
     replaces: { type: Schema.Types.ObjectId, ref: 'Plan' },
+    yearlyOf: { type: Schema.Types.ObjectId, ref: 'Plan', index: true },
+    yearlyDiscountBps: { type: Number, min: 0 },
     /*
       Integer minor units. Only the free tier may be zero, and it is zero by
       definition rather than by price -- a paid plan at zero would be sent to
