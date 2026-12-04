@@ -74,6 +74,10 @@ export type NotificationType =
   | 'SUBSCRIPTION_RENEWED'
   | 'SUBSCRIPTION_CANCELLED'
   | 'SUBSCRIPTION_EXPIRED'
+  // Said before the event, not after it: a charge that is coming, or a
+  // cancelled plan whose last day is near.
+  | 'SUBSCRIPTION_RENEWING'
+  | 'SUBSCRIPTION_ENDING'
 
 /**
  * How insistent this is.
