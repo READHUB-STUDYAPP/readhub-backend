@@ -1,6 +1,7 @@
 import PaymentIntent from '../../models/paymentIntent.js'
 import { verifyByReference } from './flutterwave.js'
 import { linkMissingSubscriptions } from './lifecycle.js'
+import { remindUpcomingRenewals } from './remind.js'
 import {
   applyUnappliedPayments,
   applyVerifiedTransaction,
@@ -39,6 +40,8 @@ export interface ReconcileReport {
   expired: number
   /** Live subscriptions that gained a provider id, and so became cancellable. */
   linked: number
+  /** Subscribers warned that a charge, or their last day, is coming. */
+  reminded: number
 }
 
 export async function reconcilePayments(): Promise<ReconcileReport> {
@@ -51,6 +54,7 @@ export async function reconcilePayments(): Promise<ReconcileReport> {
     graced: 0,
     expired: 0,
     linked: 0,
+    reminded: 0,
   }
 
   const pending = await PaymentIntent.find({
@@ -142,6 +146,21 @@ export async function reconcilePayments(): Promise<ReconcileReport> {
   report.graced = lapsed.graced
   report.expired = lapsed.expired
 
+  /*
+    The same question from the other end: that pass asks which periods have
+    ended, this asks which are about to.
+
+    Guarded separately so a reminder that throws cannot cost us the grace and
+    expiry work above, which has already happened by this point and matters
+    more -- nobody loses access because an email server was down.
+  */
+  try {
+    const reminders = await remindUpcomingRenewals()
+    report.reminded = reminders.reminded
+  } catch (error) {
+    console.error('[billing] could not send renewal reminders', error)
+  }
+
   return report
 }
 
@@ -167,7 +186,7 @@ export function startReconciliation(): NodeJS.Timeout | null {
   return setInterval(() => {
     void reconcilePayments()
       .then((report) => {
-        if (report.granted || report.closed || report.expired || report.linked) {
+        if (report.granted || report.closed || report.expired || report.linked || report.reminded) {
           console.log('[billing] reconciliation', report)
         }
       })

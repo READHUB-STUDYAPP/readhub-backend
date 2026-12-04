@@ -33,6 +33,21 @@ export const INTENT_RANK: Record<PaymentIntentStatus, number> = {
 
 export type PayerType = 'user' | 'community'
 
+/**
+ * What the money is for.
+ *
+ * A subscription renews and a book does not, and almost nothing downstream
+ * should treat them alike -- so the difference is a field rather than
+ * something inferred from which of `plan` and `book` happens to be filled in.
+ * Inferring it would mean every reader of this row re-deriving the same
+ * answer, and the first one to get it wrong settles a book purchase as a
+ * subscription.
+ *
+ * Defaulted to `subscription`, because every row that existed before books
+ * could be bought is one.
+ */
+export type PaymentPurpose = 'subscription' | 'book'
+
 export interface IPaymentIntent extends Document {
   /** Ours, unique, and the key for everything that follows. */
   txRef: string
@@ -41,7 +56,11 @@ export interface IPaymentIntent extends Document {
   subject: Types.ObjectId
   /** Who clicked pay. For a community this is a person, not the community. */
   initiatedBy: Types.ObjectId
-  plan: Types.ObjectId
+  purpose: PaymentPurpose
+  /** The plan being subscribed to. Absent on a book purchase. */
+  plan?: Types.ObjectId
+  /** The book being bought. Absent on a subscription. */
+  book?: Types.ObjectId
   expectedAmountMinor: number
   currency: CurrencyCode
   status: PaymentIntentStatus
@@ -77,7 +96,14 @@ const paymentIntentSchema = new Schema<IPaymentIntent>(
     payerType: { type: String, required: true, enum: ['user', 'community'] },
     subject: { type: Schema.Types.ObjectId, required: true },
     initiatedBy: { type: Schema.Types.ObjectId, ref: 'User', required: true },
-    plan: { type: Schema.Types.ObjectId, ref: 'Plan', required: true },
+    purpose: {
+      type: String,
+      required: true,
+      enum: ['subscription', 'book'],
+      default: 'subscription',
+    },
+    plan: { type: Schema.Types.ObjectId, ref: 'Plan' },
+    book: { type: Schema.Types.ObjectId, ref: 'Book' },
     expectedAmountMinor: { type: Number, required: true, min: 1 },
     currency: { type: String, required: true, enum: SUPPORTED_CURRENCIES },
     status: {
@@ -114,6 +140,16 @@ paymentIntentSchema.index(
 // "Is this payer already in the middle of buying this plan?" -- the question
 // asked on every checkout, and the guard against a double-click charging twice.
 paymentIntentSchema.index({ payerType: 1, subject: 1, plan: 1, status: 1, expiresAt: -1 })
+
+/*
+  The same guard, for a book.
+
+  The index above has `plan` as its third key, which a book intent does not
+  have -- so the reuse lookup that stops a double tap buying a book twice was
+  a collection scan on every checkout. The guard against charging twice should
+  not be the slowest query in the file.
+*/
+paymentIntentSchema.index({ purpose: 1, subject: 1, book: 1, status: 1, expiresAt: 1 })
 
 // The reconciliation sweep: everything still pending, oldest first.
 paymentIntentSchema.index({ status: 1, createdAt: 1 })
