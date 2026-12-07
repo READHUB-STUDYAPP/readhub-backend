@@ -25,10 +25,12 @@ import authorRoutes from './routes/author.route.js'
 import buddyRoutes from './routes/buddy.route.js'
 import moderationRoutes from './routes/moderation.route.js'
 import billingRoutes from './routes/billing.route.js'
+import marketplaceRoutes from './routes/marketplace.route.js'
 import { startReconciliation } from './services/billing/reconcile.js'
 import { seedLegacyGates } from './services/billing/seedGates.js'
 import { seedAdminRoles } from './services/seedAdminRoles.js'
 import { migratePlanEntitlements, seedFreePlans } from './services/seedFreePlans.js'
+import { startKycRetention } from './services/kycRetention.js'
 import { emailConfiguration } from './services/email.js'
 
 dotenv.config()
@@ -87,6 +89,7 @@ app.use('/api/profile', userProfile)
 app.use('/api/cloudinary-signature', cloudinaryRoutes)
 app.use('/api/waitlist', waitList)
 app.use('/api/book', bookRoutes)
+app.use('/api/marketplace', marketplaceRoutes)
 app.use('/api/notes', noteRoutes)
 app.use('/api/discover', discoverRoutes)
 app.use('/api/admin', adminRoutes)
@@ -124,6 +127,9 @@ app.listen(PORT, async () => {
   await seedFreePlans()
   // The net under the webhook: every pending payment is asked about directly.
   startReconciliation()
+  // Identity documents are deleted once they have served their purpose. The
+  // row survives; only the file goes.
+  startKycRetention()
 
   // Say plainly whether mail can be sent. An unconfigured mailer fails
   // silently -- every send returns success:false and most callers never look

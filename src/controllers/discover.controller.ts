@@ -1,6 +1,7 @@
 import type { Request, Response } from 'express'
 import { isValidObjectId, Types } from 'mongoose'
-import Book from '../models/Books.js'
+import Book, { freeToAddFilter, isPaidListing } from '../models/Books.js'
+import { rootOf } from '../services/bookSharing.js'
 import ReadingSession from '../models/readingSession.js'
 
 const errMessage = (error: unknown): string =>
@@ -46,7 +47,7 @@ export const getTrending = async (req: Request, res: Response) => {
 
     // Public ids first, off an index, so the aggregation below only ever walks
     // sessions that can possibly qualify.
-    const publicBooks = await Book.find({ isPublic: true }).select('_id').lean()
+    const publicBooks = await Book.find({ ...freeToAddFilter }).select('_id').lean()
     if (publicBooks.length === 0) return res.json([])
 
     const publicIds = publicBooks.map((book) => book._id)
@@ -110,7 +111,7 @@ export const getRecommended = async (req: Request, res: Response) => {
     }
 
     const candidates = await Book.find({
-      isPublic: true,
+      ...freeToAddFilter,
       _id: { $nin: Array.from(exclude).map((id) => new Types.ObjectId(id)) },
       uploadedBy: { $ne: req.user.id },
     })
@@ -162,9 +163,27 @@ export const addToLibrary = async (req: Request, res: Response) => {
       return res.status(400).json({ message: 'Invalid book id' })
     }
 
-    // Scoped to public books, so this cannot be used to pull a private one.
-    const source = await Book.findOne({ _id: bookId, isPublic: true }).lean()
-    if (!source) return res.status(404).json({ message: 'Book not found' })
+    /*
+      Scoped to what a reader may actually be handed, not merely to `isPublic`.
+
+      This used to read `{ _id, isPublic: true }`, and approving a listing sets
+      `isPublic`. So every approved book -- including one priced at five
+      thousand naira -- could be copied here, in full, for nothing, by anybody
+      with its id. The price was never consulted. `freeToAddFilter` is the one
+      answer to "may this be handed over", and it is the same one Explore uses
+      to decide what to show in the first place.
+    */
+    const source = await Book.findOne({ _id: bookId, ...freeToAddFilter }).lean()
+    if (!source) {
+      // Told apart from a missing book on purpose: a reader who followed a
+      // link to a listing deserves to know it is for sale, not that it does
+      // not exist.
+      const forSale = await Book.findOne({ _id: bookId }).select('authorProfile priceMinor').lean()
+      if (isPaidListing(forSale)) {
+        return res.status(409).json({ message: 'This book is for sale, so it is not a free copy' })
+      }
+      return res.status(404).json({ message: 'Book not found' })
+    }
 
     if (String(source.uploadedBy) === req.user.id) {
       return res.status(400).json({ message: 'This book is already yours' })
@@ -215,6 +234,39 @@ export const setVisibility = async (req: Request, res: Response) => {
 
     if (typeof req.body?.isPublic !== 'boolean') {
       return res.status(400).json({ message: 'isPublic must be true or false' })
+    }
+
+    /*
+      You may share what you wrote. You may not share what you bought.
+
+      This was scoped to `uploadedBy` alone, which was right while the only
+      copies in a library were free ones taken from Explore. A bought book is
+      a copy too, carrying the original's file and owned by the buyer -- so
+      one purchase and one call to this endpoint made a paid book public, and
+      `freeToAddFilter` would then hand a permanent copy to anybody who asked.
+      Every other door was shut: `addToLibrary` refuses a priced listing,
+      `listBook` refuses a copy, buddy sharing resolves to the paid root. This
+      was the one with no check, and nothing walked through it until there
+      were bought copies to walk.
+
+      Checked against the ROOT rather than this row, because a copy of a copy
+      would otherwise launder the provenance one level at a time.
+    */
+    if (req.body.isPublic === true) {
+      const mine = await Book.findOne({ _id: bookId, uploadedBy: req.user.id })
+        .select('sourceBookId')
+        .lean()
+      if (!mine) return res.status(404).json({ message: 'Book not found' })
+
+      if (mine.sourceBookId) {
+        const root = await rootOf(mine.sourceBookId)
+        if (isPaidListing(root)) {
+          return res.status(403).json({
+            message:
+              'This is a book you bought, so it stays in your library. Sharing it would give away somebody else’s work.',
+          })
+        }
+      }
     }
 
     const book = await Book.findOneAndUpdate(

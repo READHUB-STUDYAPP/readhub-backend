@@ -3,6 +3,12 @@ import CommunityMember from '../../models/communityMember.js'
 import User from '../../models/User.js'
 import { sendEmail } from '../email.js'
 import { notify } from '../notification.service.js'
+import {
+  cancellationEmail,
+  paymentProblemEmail,
+  receiptEmail,
+  renewalDueEmail,
+} from './emails.js'
 
 /**
  * Telling somebody their money arrived.
@@ -53,47 +59,6 @@ async function recipientsFor(
   return out
 }
 
-function receiptHtml(input: {
-  name?: string
-  planName: string
-  amountMinor: number
-  currency: CurrencyCode
-  renewsOn: Date
-  kind: 'initial' | 'renewal'
-}): string {
-  const amount = formatMoney({ amountMinor: input.amountMinor, currency: input.currency })
-  const renews = input.renewsOn.toLocaleDateString('en-GB', {
-    day: 'numeric',
-    month: 'long',
-    year: 'numeric',
-  })
-
-  return `
-    <div style="font-family:system-ui,-apple-system,'Segoe UI',sans-serif;max-width:520px;margin:0 auto;color:#0d1726">
-      <h2 style="font-size:20px;margin:0 0 16px">
-        ${input.kind === 'renewal' ? 'Your plan renewed' : 'Thanks — your payment went through'}
-      </h2>
-      <p style="font-size:15px;line-height:1.6;color:#475569;margin:0 0 20px">
-        ${input.name ? `Hi ${input.name},` : 'Hi,'}
-        ${
-          input.kind === 'renewal'
-            ? 'your ReadHub plan has renewed for another period.'
-            : 'your ReadHub plan is active and everything it includes is available now.'
-        }
-      </p>
-      <table style="width:100%;border-collapse:collapse;font-size:14px;margin-bottom:20px">
-        <tr><td style="padding:8px 0;color:#64748b">Plan</td><td style="padding:8px 0;text-align:right;font-weight:600">${input.planName}</td></tr>
-        <tr><td style="padding:8px 0;color:#64748b">Amount</td><td style="padding:8px 0;text-align:right;font-weight:600">${amount}</td></tr>
-        <tr><td style="padding:8px 0;color:#64748b">Renews on</td><td style="padding:8px 0;text-align:right;font-weight:600">${renews}</td></tr>
-      </table>
-      <p style="font-size:13px;line-height:1.6;color:#64748b;margin:0">
-        You can cancel any time from your billing settings. Cancelling stops the
-        next charge and you keep everything until ${renews}.
-      </p>
-    </div>
-  `
-}
-
 /** A payment landed and access has been granted. */
 export async function announcePayment(input: {
   subjectType: 'user' | 'community'
@@ -130,11 +95,7 @@ export async function announcePayment(input: {
 
       const sent = await sendEmail({
         to: person.email,
-        subject:
-          input.kind === 'renewal'
-            ? `Your ReadHub plan renewed — ${amount}`
-            : `Your ReadHub receipt — ${amount}`,
-        html: receiptHtml({ ...input, name: person.name }),
+        ...receiptEmail({ ...input, name: person.name }),
       })
 
       if (!sent.success) {
@@ -175,6 +136,32 @@ export async function announcePaymentProblem(input: {
         actionRoute: '/profile/settings',
         dedupeKey: `payment-problem:${input.subject}:${until ?? 'none'}`,
       })
+
+      if (!person.email) continue
+
+      /*
+        Sent here rather than through `notify`'s email channel, for the same
+        reason the receipt is: `notify` defaults to in-app and push, and its
+        email is the generic notification body. This one needs the deadline in
+        bold and a button that goes straight to the card.
+
+        No double send. Nothing above asks for the email channel, so this is
+        the only email this event produces -- which is worth stating, because
+        a second, parallel email is precisely the bug the notification service
+        carries a warning about.
+      */
+      const sent = await sendEmail({
+        to: person.email,
+        ...paymentProblemEmail({
+          name: person.name,
+          planName: input.planName,
+          graceUntil: input.graceUntil,
+        }),
+      })
+
+      if (!sent.success) {
+        console.warn('[billing] payment problem email did not send', { to: person.email })
+      }
     }
   } catch (error) {
     console.error('[billing] could not announce a payment problem', error)
@@ -207,8 +194,103 @@ export async function announceCancellation(input: {
         actionRoute: '/profile/settings',
         dedupeKey: `cancelled:${input.subject}:${input.accessUntil.toISOString()}`,
       })
+
+      if (!person.email) continue
+
+      /*
+        A cancellation is a money decision and belongs in writing. Without
+        this, the only record somebody had of stopping a recurring charge was
+        an in-app row they would have to go looking for -- and the question it
+        answers, "am I still being charged?", is one people ask their bank
+        rather than the app.
+      */
+      const sent = await sendEmail({
+        to: person.email,
+        ...cancellationEmail({ name: person.name, accessUntil: input.accessUntil }),
+      })
+
+      if (!sent.success) {
+        console.warn('[billing] cancellation email did not send', { to: person.email })
+      }
     }
   } catch (error) {
     console.error('[billing] could not announce a cancellation', error)
+  }
+}
+
+/**
+ * A charge is coming, or access is about to end.
+ *
+ * Nothing warned anybody before this existed. The first a subscriber heard of
+ * a renewal was the receipt, after the money had gone, or the failure notice
+ * three days after it did not -- and the commonest reasons a card declines
+ * here, an expired card or an empty account that morning, are all things the
+ * subscriber could have fixed if anyone had told them it was coming.
+ *
+ * The same date means opposite things depending on standing, so the two are
+ * never collapsed: on a live subscription it is a charge to expect, and on a
+ * cancelled one it is the day everything stops. Calling the second a renewal
+ * would be wrong in the direction that makes people angry.
+ */
+export async function announceRenewalDue(input: {
+  subjectType: 'user' | 'community'
+  subject: string
+  planName: string
+  amountMinor: number
+  currency: CurrencyCode
+  renewsOn: Date
+  /** True when the plan is cancelling and this date is when access ends. */
+  ending: boolean
+}): Promise<void> {
+  try {
+    const people = await recipientsFor(input.subjectType, input.subject)
+    const amount = formatMoney({ amountMinor: input.amountMinor, currency: input.currency })
+    const on = input.renewsOn.toLocaleDateString('en-GB', { day: 'numeric', month: 'long' })
+
+    for (const person of people) {
+      await notify({
+        user: person.id,
+        type: input.ending ? 'SUBSCRIPTION_ENDING' : 'SUBSCRIPTION_RENEWING',
+        category: 'system',
+        /*
+          Normal, not high. This is a courtesy before an expected event, not
+          something gone wrong -- `announcePaymentProblem` is the high one,
+          and making both loud would teach people to ignore the loud one.
+        */
+        title: input.ending ? 'Your plan ends soon' : 'Your plan renews soon',
+        message: input.ending
+          ? `You will not be charged again. Everything stays available until ${on}.`
+          : `${input.planName} renews on ${on} for ${amount}.`,
+        actionRoute: '/profile/settings',
+        /*
+          Keyed on the period this is about, so the sweep running every five
+          minutes cannot say it twice -- and so next period's reminder is a
+          different notice rather than a suppressed repeat of this one.
+        */
+        dedupeKey: `renewal-due:${input.subject}:${input.renewsOn.toISOString()}`,
+      })
+
+      if (!person.email) continue
+
+      const sent = await sendEmail({
+        to: person.email,
+        ...renewalDueEmail({
+          name: person.name,
+          planName: input.planName,
+          amountMinor: input.amountMinor,
+          currency: input.currency,
+          renewsOn: input.renewsOn,
+          ending: input.ending,
+        }),
+      })
+
+      if (!sent.success) {
+        console.warn('[billing] renewal reminder email did not send', { to: person.email })
+      }
+    }
+  } catch (error) {
+    // A reminder that fails to send must never disturb the sweep that sends
+    // it: expiry and grace run in the same pass and matter more than this.
+    console.error('[billing] could not announce an upcoming renewal', error)
   }
 }

@@ -21,6 +21,7 @@ import mongoose, { Schema, Document, Model } from 'mongoose'
 
 export const FEATURE_KEYS = [
   'buddies.extraActivePairs',
+  'communities.create',
   'buddies.advancedFilters',
   'communities.unlimitedGroups',
   'communities.customCover',
@@ -48,6 +49,7 @@ export type FeatureKey = (typeof FEATURE_KEYS)[number]
  */
 export const FEATURE_KIND: Record<FeatureKey, 'amount' | 'switch'> = {
   'buddies.extraActivePairs': 'amount',
+  'communities.create': 'amount',
   'buddies.advancedFilters': 'switch',
   'communities.unlimitedGroups': 'amount',
   'communities.customCover': 'switch',
@@ -55,9 +57,33 @@ export const FEATURE_KIND: Record<FeatureKey, 'amount' | 'switch'> = {
   'insights.advancedStatistics': 'switch',
 }
 
+/**
+ * Which kind of plan carries each key.
+ *
+ * Not decoration: enforcement decides the audience from the SUBJECT it is
+ * weighing. `communities.unlimitedGroups` is checked against a community, so
+ * only a community plan can lift it; `communities.create` is checked against
+ * the person, so only a reader plan can -- despite both being named
+ * `communities.*`, which is exactly how the two get confused.
+ *
+ * Without this, a guard asking "is there a plan on sale with this key?" could
+ * be satisfied by a plan nobody affected can buy, and a guard asking "what
+ * does a free account get?" could read the wrong free plan entirely.
+ */
+export const FEATURE_AUDIENCE: Record<FeatureKey, 'reader' | 'community'> = {
+  'buddies.extraActivePairs': 'reader',
+  'buddies.advancedFilters': 'reader',
+  'communities.create': 'reader',
+  'communities.unlimitedGroups': 'community',
+  'communities.customCover': 'community',
+  'reader.offlineDownloads': 'reader',
+  'insights.advancedStatistics': 'reader',
+}
+
 /** The unit shown beside an amount in the admin screen. */
 export const FEATURE_UNIT: Partial<Record<FeatureKey, string>> = {
   'buddies.extraActivePairs': 'buddies at once',
+  'communities.create': 'communities run at once',
   'communities.unlimitedGroups': 'groups per community',
   'reader.offlineDownloads': 'books on the device',
 }
@@ -78,6 +104,10 @@ export const FEATURE_LABELS: Record<FeatureKey, { label: string; description: st
     // so the label carries the truth and the key stays put.
     label: 'Reading groups per community',
     description: 'How many groups one community may run at the same time.',
+  },
+  'communities.create': {
+    label: 'Communities a reader may run',
+    description: 'How many communities one person may own at the same time. Joining somebody else’s is always free.',
   },
   'communities.customCover': {
     label: 'Custom community cover',

@@ -68,6 +68,26 @@ export const sensitiveLimiter = rateLimit({
 })
 
 /**
+ * Billing reads: dearer than an ordinary request, cheaper than a payment.
+ *
+ * `/billing/me` costs around ten queries and now takes a caller-chosen
+ * community id, so the general 300-a-minute allowance is loose for it. The
+ * payment limiter is far too tight in the other direction: this is a read a
+ * screen makes on load, and a reader opening a few communities in a minute
+ * would meet a 429 on a page that is only trying to tell them what their plan
+ * is. Sixty is more than any person does by hand and a fraction of what a
+ * loop wants.
+ */
+export const billingReadLimiter = rateLimit({
+  windowMs: 60_000,
+  limit: 60,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  keyGenerator: perUserOrIp,
+  handler: tooMany('Too many requests. Give it a moment.'),
+})
+
+/**
  * Anything that spends our Flutterwave quota.
  *
  * Tight on purpose. A person pays a handful of times a year; a loop does it

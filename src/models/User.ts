@@ -12,6 +12,8 @@ export interface IUser extends Document {
   appleId?: string
   provider: ('local' | 'google' | 'apple')[]
   role: UserRole
+  /** What they said they were at sign-up. Never a permission. */
+  accountKind?: 'student' | 'reader' | 'author'
   /**
    * Which kind of administrator, when `role` is 'admin'.
    *
@@ -61,6 +63,26 @@ const userSchema = new Schema<IUser>(
       enum: ['user', 'admin'],
       default: 'user',
       index: true,
+    },
+    /*
+      What somebody said they were when they signed up.
+
+      Deliberately NOT a permission and deliberately not `role`. Being an
+      author is something an account becomes, by creating an author profile
+      and having an identity approved -- it is never a kind of account, so
+      nothing anywhere may read this to decide what somebody is allowed to do.
+      `AuthorProfile` is one-to-one with a user precisely so an author is also
+      a reader, with a library and buddies.
+
+      It is kept because it is the only record of who is actually signing up,
+      and because the answer should steer onboarding and recommendations
+      later. Today it steers one redirect and nothing else.
+    */
+    accountKind: {
+      type: String,
+      enum: ['student', 'reader', 'author'],
+      // No default: every account that predates this question never answered
+      // it, and a default would invent an answer on their behalf.
     },
     /*
       Which kind of administrator. No default: an ordinary reader has none,

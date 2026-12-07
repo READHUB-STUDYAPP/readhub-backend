@@ -18,6 +18,7 @@ import UserReport, {
   type ReportReason,
   type ReportSurface,
 } from '../models/userReport.js'
+import { refusePayment } from '../services/billing/gates.js'
 import { atCapacity, describeLimit, limitsFor } from '../services/buddyLimits.js'
 import {
   achievementsFor,
@@ -210,6 +211,16 @@ export const saveMyProfile = async (req: Request, res: Response) => {
 /* --------------------------------------------------------------- discovery */
 
 /**
+ * The filters a plan pays for.
+ *
+ * Kept as a set beside the endpoint rather than derived from the query
+ * branches below, so that adding a fourth narrowing is a deliberate decision
+ * about whether it is free -- not something that quietly becomes free because
+ * whoever added it did not know this list existed.
+ */
+const ADVANCED_FILTERS = new Set(['same-book', 'same-goal', 'same-genre'])
+
+/**
  * Readers worth suggesting, scored and sorted.
  *
  * The pool is capped and scored in memory. Scoring in the database would need a
@@ -232,6 +243,32 @@ export const discoverBuddies = async (req: Request, res: Response) => {
 
     const filter = String(req.query.filter ?? 'recommended')
     const skip = Math.max(0, Number(req.query.skip) || 0)
+
+    /*
+      The narrowings are the paid half of this screen.
+
+      `buddies.advancedFilters` has been seeded gated since the payment system
+      arrived -- a record of a restriction that predates it -- and until now
+      nothing read it. `limitsFor` computed the flag, handed it to the client
+      and no endpoint honoured it, so every free reader could filter by book,
+      goal and genre regardless. A limit nothing enforces is worse than no
+      limit at all: the admin screen said it was on, the panel charged for it,
+      and it was free to anyone who tapped the pill.
+
+      The unfiltered list stays free. It is the screen itself -- refusing it
+      would mean selling Reading Buddy rather than selling the filters.
+    */
+    if (ADVANCED_FILTERS.has(filter)) {
+      const user = await User.findById(req.user.id).select('role').lean()
+      const limits = await limitsFor(user, req.user.id)
+      if (!limits.advancedFilters) {
+        return refusePayment(
+          res,
+          'buddies.advancedFilters',
+          'Filtering suggestions by book, goal and genre is part of a plan. The recommended list is always free.',
+        )
+      }
+    }
 
     const excluded = await blockedIds(req.user.id)
     excluded.add(req.user.id)
@@ -433,15 +470,30 @@ export const sendRequest = async (req: Request, res: Response) => {
 
     if (already) return res.status(409).json({ message: 'You are already buddies' })
 
+    /*
+      402, not 403.
+
+      This refusal is a price, not a prohibition: the reader is one plan away
+      from it, and `buddies.extraActivePairs` is seeded GATED -- the one-buddy
+      free tier predates the payment system, so this is the refusal most
+      readers will ever meet. As a 403 it carried no `upgradeRequired`, the
+      client's interceptor passed it straight through, and the reader was told
+      to end a friendship with no mention that paying was the alternative.
+
+      The old body's `limit: 'activeBuddies'` was the name of the limit, not
+      its value, and nothing ever read it. `refusePayment` sends the number,
+      which is what a client needs to say "two of two" rather than "your
+      limit".
+    */
     if (atCapacity(activeBuddies, limits.activeBuddies)) {
-      return res.status(403).json({
-        message:
-          limits.activeBuddies === 1
-            ? 'You can have one reading buddy at a time. End your current one to start another.'
-            : `Your plan allows ${describeLimit(limits.activeBuddies)} reading buddies at once.`,
-        limit: 'activeBuddies',
-        limits,
-      })
+      return refusePayment(
+        res,
+        'buddies.extraActivePairs',
+        limits.activeBuddies === 1
+          ? 'You can have one reading buddy at a time. End your current one to start another, or take a plan to read with more.'
+          : `Your plan allows ${describeLimit(limits.activeBuddies)} reading buddies at once.`,
+        limits.activeBuddies,
+      )
     }
 
     if (pending >= limits.pendingRequests) {
@@ -551,15 +603,16 @@ export const respondToRequest = async (req: Request, res: Response) => {
     const limits = await limitsFor(user, req.user.id)
     const activeBuddies = await Buddy.countDocuments({ users: req.user.id, status: 'active' })
 
+    /* The same refusal from the other side of the handshake. See `sendRequest`. */
     if (atCapacity(activeBuddies, limits.activeBuddies)) {
-      return res.status(403).json({
-        message:
-          limits.activeBuddies === 1
-            ? 'You already have a reading buddy. End that one first to accept this.'
-            : `Your plan allows ${describeLimit(limits.activeBuddies)} reading buddies at once. End one to accept this.`,
-        limit: 'activeBuddies',
-        limits,
-      })
+      return refusePayment(
+        res,
+        'buddies.extraActivePairs',
+        limits.activeBuddies === 1
+          ? 'You already have a reading buddy. End that one first to accept this, or take a plan to read with more.'
+          : `Your plan allows ${describeLimit(limits.activeBuddies)} reading buddies at once. End one to accept this.`,
+        limits.activeBuddies,
+      )
     }
 
     const senderId = String(request.from)

@@ -30,7 +30,15 @@ import User from '../models/User.js'
 
 /** Keys whose values never belong in a log, whatever they are nested inside. */
 const SECRET_KEYS =
-  /pass(word|phrase)?|token|secret|authorization|cookie|otp|pin|cvv|card|^key$|apikey|hash|signature/i
+  /*
+    `account`, `iban`, `nuban` and `bank` were added when bank details arrived.
+    The withdrawal entry already avoided the account number by remembering to
+    -- this is the guard doing it instead, so the next caller does not have
+    to. The realistic way one gets in is free text: an administrator pasting
+    "wrong account, should be 0123456789" into a rejection note, which lands
+    in a never-expiring money row that anybody with `audit.read` can read.
+  */
+  /pass(word|phrase)?|token|secret|authorization|cookie|otp|pin|cvv|card|^key$|apikey|hash|signature|account(number|no)?|iban|nuban|bank(account)?/i
 
 /** Values longer than this are truncated: metadata is a note, not a payload. */
 const MAX_VALUE = 300
@@ -131,7 +139,26 @@ export interface AuditInput {
  * blank where the name should be -- which is the one entry somebody is most
  * likely to be looking for.
  */
-export async function audit(req: Request, input: AuditInput): Promise<void> {
+export async function audit(
+  req: Request,
+  input: AuditInput,
+  options?: {
+    /*
+      Rethrow instead of swallowing.
+
+      The default is to swallow, and for almost everything that is right: the
+      action already happened, and failing the response because the note about
+      it could not be filed would be worse than the missing note.
+
+      A handful of actions invert that. Opening somebody's identity document
+      is one: there, the audit entry is not a note about something that
+      already happened, it is the precondition for letting it happen at all.
+      An unaccountable look at a passport is worse than a reviewer being told
+      to try again, so that caller asks for the failure.
+    */
+    strict?: boolean
+  },
+): Promise<void> {
   try {
     const actorId = req.user?.id
 
@@ -160,10 +187,9 @@ export async function audit(req: Request, input: AuditInput): Promise<void> {
       expiresAt: expiryFor(input.category),
     })
   } catch (error) {
-    // Never rethrown. The action itself already happened, and failing the
-    // response because the note about it could not be filed would be worse
-    // than the missing note.
     console.error('[audit] could not record an entry', { action: input.action, error })
+    // Only where the caller has said the entry gates the action.
+    if (options?.strict) throw error
   }
 }
 
@@ -235,6 +261,19 @@ export async function auditAnonymous(
  */
 export const AUDIT_ACTIONS: { action: string; category: AuditCategory; label: string }[] = [
   // Privileged
+  /*
+    Payouts, in the catalogue because the audit screen builds its filter from
+    this array. An action missing from it is one nobody can search for --
+    which, as the note on the array says, is precisely the one somebody will
+    be looking for.
+  */
+  { action: 'withdrawal.requested', category: 'money', label: 'Withdrawal requested' },
+  { action: 'withdrawal.cancelled', category: 'money', label: 'Withdrawal cancelled' },
+  { action: 'withdrawal.approved', category: 'money', label: 'Withdrawal approved' },
+  { action: 'withdrawal.paid', category: 'money', label: 'Withdrawal paid' },
+  { action: 'withdrawal.rejected', category: 'money', label: 'Withdrawal rejected' },
+  { action: 'withdrawal.failed', category: 'money', label: 'Withdrawal failed' },
+  { action: 'withdrawal.mandate.viewed', category: 'privileged', label: 'Bank mandate viewed' },
   { action: 'plan.created', category: 'privileged', label: 'Plan created' },
   { action: 'plan.updated', category: 'privileged', label: 'Plan updated' },
   { action: 'plan.archived', category: 'privileged', label: 'Plan archived' },
@@ -248,7 +287,51 @@ export const AUDIT_ACTIONS: { action: string; category: AuditCategory; label: st
   { action: 'member.role.changed', category: 'privileged', label: 'Member role changed' },
   { action: 'member.removed', category: 'privileged', label: 'Member removed' },
   { action: 'community.deleted', category: 'privileged', label: 'Community deleted' },
+  /*
+    `privileged`, not `activity`, and the difference is the TTL.
+
+    Deleting a reading group ends the conversation and the schedule that went
+    with it, and the question it raises -- "the group we were reading in is
+    gone, who did that?" -- is asked long after an activity row would have
+    expired.
+
+    `group.created` sits here for the same reason rather than among the
+    activity rows below. The group slot it spends is held for as long as the
+    group exists, so "who used these up" is asked well outside a ninety-day
+    window -- and an answer that expires while the condition it explains is
+    still in force is not an answer. The sociable half of the event is in the
+    community feed; this is the half somebody audits.
+  */
+  { action: 'group.deleted', category: 'privileged', label: 'Reading group deleted' },
+  { action: 'group.created', category: 'privileged', label: 'Reading group created' },
   { action: 'community.rules.updated', category: 'privileged', label: 'Community rules updated' },
+  { action: 'author.kyc.submitted', category: 'privileged', label: 'Author identity submitted' },
+  { action: 'author.kyc.approved', category: 'privileged', label: 'Author identity approved' },
+  { action: 'author.kyc.rejected', category: 'privileged', label: 'Author identity rejected' },
+  /*
+    Looking at the document is its own event, not a detail of the decision.
+    A reviewer may open an identity document and decide nothing, and that is
+    exactly the access worth accounting for afterwards.
+
+    `privileged`, not `security`, and the difference is a TTL: security
+    entries are deleted after 180 days. "Which administrator opened this
+    person's ID" is precisely what a subject-access request or a breach
+    investigation needs years later -- it must not expire on the same horizon
+    as the document it describes.
+  */
+  { action: 'author.kyc.document.viewed', category: 'privileged', label: 'Identity document opened' },
+  { action: 'author.kyc.document.purged', category: 'privileged', label: 'Identity document purged' },
+  /*
+    Deciding a listing is privileged, not money.
+
+    No money moves when a book is approved; what changes is whether it may
+    move later. The entry has to say which book, at what price, and on whose
+    judgement, because the first question after a disputed sale is whether
+    anybody checked the thing before it went on sale.
+  */
+  { action: 'book.listing.approved', category: 'privileged', label: 'Book listing approved' },
+  { action: 'book.listing.rejected', category: 'privileged', label: 'Book listing rejected' },
+  { action: 'book.listing.delisted', category: 'privileged', label: 'Book listing taken off sale' },
 
   // Money
   { action: 'checkout.started', category: 'money', label: 'Checkout started' },
@@ -259,6 +342,13 @@ export const AUDIT_ACTIONS: { action: string; category: AuditCategory; label: st
   { action: 'reconciliation.run', category: 'money', label: 'Reconciliation run' },
   { action: 'payments.paused', category: 'money', label: 'Payments paused' },
   { action: 'payments.resumed', category: 'money', label: 'Payments resumed' },
+  /*
+    Money, because it changes what every author is paid from the next sale on.
+    Sales already made keep the rate they froze, so this entry is the only
+    record of when the terms changed -- which is what an author asking "why is
+    my cut different this month?" is owed an answer from.
+  */
+  { action: 'commission.rate.changed', category: 'money', label: 'Commission rate changed' },
 
   // Security
   { action: 'auth.login', category: 'security', label: 'Signed in' },
@@ -270,6 +360,9 @@ export const AUDIT_ACTIONS: { action: string; category: AuditCategory; label: st
 
   // Activity
   { action: 'book.added', category: 'activity', label: 'Book added' },
+  // The author's own side of the queue: what they asked for, and at what price.
+  { action: 'book.listing.submitted', category: 'activity', label: 'Book listing submitted' },
+  { action: 'book.listing.withdrawn', category: 'activity', label: 'Book listing withdrawn by author' },
   { action: 'book.completed', category: 'activity', label: 'Book completed' },
   { action: 'community.joined', category: 'activity', label: 'Community joined' },
   { action: 'buddy.accepted', category: 'activity', label: 'Buddy accepted' },

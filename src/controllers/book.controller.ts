@@ -398,9 +398,17 @@ export const getStatistics = async (req: Request, res: Response) => {
   try {
     const userId = req.user!.id
 
+    /*
+      The start of today, on the server's own clock.
+
+      The same boundary `todayReadingMinutes` is rolled over against in
+      startReading and endReading, deliberately: pages today and minutes today
+      sit beside each other on the dashboard, and a reader whose minutes reset
+      at one hour and whose pages reset at another would be looking at two
+      figures that disagree about what "today" is.
+    */
     const localTodayStart = new Date()
     localTodayStart.setHours(0, 0, 0, 0)
-    const localTodayStartTime = localTodayStart.getTime()
 
     const now = new Date()
     const utcMidnight = new Date(
@@ -413,7 +421,7 @@ export const getStatistics = async (req: Request, res: Response) => {
     const weekEnd = new Date(weekStart)
     weekEnd.setUTCDate(weekEnd.getUTCDate() + 7)
 
-    const [userStats, completedBooks, currentlyReading, weekSessions] =
+    const [userStats, completedBooks, currentlyReading, weekSessions, todaySessions] =
       await Promise.all([
         UserStats.findOne({ user: userId }).lean(),
 
@@ -435,9 +443,39 @@ export const getStatistics = async (req: Request, res: Response) => {
         })
           .select('duration endTime')
           .lean(),
+
+        /*
+          Pages read today, summed from the sessions themselves.
+
+          Not a counter on UserStats. A counter would have to be incremented
+          on every write path that advances a page and zeroed on every daily
+          rollover, and it would start at zero for every reader who has ever
+          used this app -- the dashboard would open on "0 Pages Today" for
+          somebody who had just read forty. `pagesRead` has been recorded on
+          every finished session all along, so the history is already here;
+          summing it is the figure, not an approximation of it.
+
+          `$gt: 0` drops the sessions where the reader moved backwards, which
+          store a negative. Those are not negative pages read, they are a
+          reader turning back a page, and nothing should subtract from the
+          day's total for it.
+        */
+        ReadingSession.find({
+          user: userId,
+          endTime: { $gte: localTodayStart },
+          pagesRead: { $gt: 0 },
+        })
+          .select('pagesRead')
+          .lean(),
       ])
 
     const dailyGoal = userStats?.dailyReadingGoal || 30
+
+    const pagesToday = (todaySessions || []).reduce((total, session) => {
+      const pages = Number(session?.pagesRead)
+      return Number.isFinite(pages) && pages > 0 ? total + pages : total
+    }, 0)
+
     const weekMinutes = Array.from({ length: 7 }, () => 0)
 
     ;(weekSessions || []).forEach((s) => {
@@ -470,6 +508,7 @@ export const getStatistics = async (req: Request, res: Response) => {
     res.status(200).json({
       dailyGoal,
       todayReadingMinutes: userStats?.todayReadingMinutes || 0,
+      pagesToday,
       currentStreak: userStats?.currentStreak || 0,
       completedBooks,
       currentlyReading,

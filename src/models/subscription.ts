@@ -43,6 +43,16 @@ export interface ISubscription extends Document {
   currentPeriodEnd: Date
   /** Access survives to here even unpaid. Absent once expired. */
   graceUntil?: Date
+  /*
+    The period end a renewal reminder has already gone out for.
+
+    The marker is the date itself rather than a boolean, so it answers the
+    only question that matters -- "have we warned them about THIS charge?" --
+    and resets itself for the next period without anything having to clear it.
+    A boolean would have to be unset on every renewal, and the renewal path
+    that forgot would silence every reminder from then on.
+  */
+  renewalRemindedFor?: Date
   cancelledAt?: Date
   endedAt?: Date
   createdAt: Date
@@ -66,6 +76,11 @@ const subscriptionSchema = new Schema<ISubscription>(
     startedAt: { type: Date, required: true, default: Date.now },
     currentPeriodEnd: { type: Date, required: true },
     graceUntil: { type: Date },
+    // Declared here as well as in the interface. Mongoose strips unknown paths
+    // from an update without complaining, so a field that exists only in the
+    // TypeScript type is a write that silently does nothing -- and here that
+    // would mean reminding the same person every five minutes forever.
+    renewalRemindedFor: { type: Date },
     cancelledAt: { type: Date },
     endedAt: { type: Date },
   },

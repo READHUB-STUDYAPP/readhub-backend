@@ -1,6 +1,11 @@
 import type { Types } from 'mongoose'
 
-import FeatureSetting, { FEATURE_KEYS, type FeatureKey } from '../../models/feature.js'
+import FeatureSetting, {
+  FEATURE_AUDIENCE,
+  FEATURE_KEYS,
+  FEATURE_KIND,
+  type FeatureKey,
+} from '../../models/feature.js'
 import Plan, { allowanceOf, audienceFor, type PlanAudience } from '../../models/plan.js'
 import Subscription, { type SubscriptionStatus } from '../../models/subscription.js'
 
@@ -206,13 +211,37 @@ export async function allowancesFor(
  */
 export async function entitlementsFor(
   context: EntitlementContext,
-): Promise<Record<FeatureKey, boolean>> {
+): Promise<Partial<Record<FeatureKey, boolean>>> {
   const limits = await allowancesFor(context)
+  const audience = audienceFor(context.subjectType)
 
-  const answer = {} as Record<FeatureKey, boolean>
+  const answer: Partial<Record<FeatureKey, boolean>> = {}
   for (const key of FEATURE_KEYS) {
+    /*
+      Only the keys that belong to this subject.
+
+      Every key used to be answered for everybody, which was harmless while
+      only readers asked. A community now asks too, and four of the seven are
+      a reader's -- so the answer claimed a community had offline downloads
+      and did not have advanced buddy matching, which are not statements about
+      a community at all. A false claim is worse than a missing key: a client
+      can see a key is absent, and cannot see that a `false` is meaningless.
+    */
+    if (FEATURE_AUDIENCE[key] !== audience) continue
+
     const limit = limits[key]
-    answer[key] = limit === null || limit > 0
+    /*
+      The same question `may` asks, including the part that makes it generous.
+
+      `may` returns true for a gated switch that no plan on sale includes,
+      because that is a removal rather than a paywall. Reading the allowance
+      alone skips that, so this map said `false` for a feature the server was
+      still granting -- and a client that hides a control on this boolean
+      would have taken away something nobody had decided to charge for. The
+      map and the gate have to answer alike or one of them is lying.
+    */
+    answer[key] =
+      FEATURE_KIND[key] === 'switch' ? await may(context, key) : limit === null || limit > 0
   }
   return answer
 }
@@ -228,6 +257,18 @@ export async function entitlementsFor(
 export async function clientLimitsFor(
   context: EntitlementContext,
 ): Promise<{ offlineBooks: number | null }> {
+  /*
+    A reader's limits. A community does not keep books on a phone.
+
+    Answering this for a community was harmless only by accident: offline
+    downloads ship ungated, so it came back `null`. The day somebody gates it,
+    every community answer would have said `offlineBooks: 0` -- and this is by
+    its own description a number the client is trusted to honour, so a client
+    reading the community's answer would stop letting anybody download
+    anything. Loaded guns are worth unloading before they are pointed.
+  */
+  if (context.subjectType !== 'user') return { offlineBooks: null }
+
   // null means no ceiling, which is also what an ungated feature returns.
   return { offlineBooks: await allowanceFor(context, 'reader.offlineDownloads') }
 }
@@ -242,7 +283,36 @@ export async function clientLimitsFor(
  */
 export async function may(context: EntitlementContext, feature: FeatureKey): Promise<boolean> {
   const limit = await allowanceFor(context, feature)
-  return limit === null || limit > 0
+  if (limit === null || limit > 0) return true
+
+  /*
+    About to say no. One more question first: is there anything to buy?
+
+    A switch is gated or it is not, and the free plan never lists one -- so
+    the moment a key is gated, every free account loses it. That is the
+    intended shape when a plan sells it. When no plan does, it is not a
+    paywall at all, it is a removal: the client shows an upgrade prompt, the
+    reader taps through to the plans, and nothing there lifts what they just
+    lost.
+
+    `buddies.advancedFilters` is the live example. It has been seeded gated
+    since the payment system arrived -- a record of a restriction that
+    predates it -- so it never passed `adminSetFeatureGate`, which is the one
+    place that asks this question. Nobody ever decided it; a boot script did.
+
+    So the answer is generous rather than wrong, which is the direction every
+    other failure in this layer falls. Enforcement still lands quietly, and
+    starts biting the day somebody puts the feature on a plan -- by which
+    time the prompt has somewhere to send people.
+  */
+  const sellable = await Plan.countDocuments({
+    active: true,
+    kind: { $ne: 'free' },
+    audience: FEATURE_AUDIENCE[feature],
+    'entitlements.feature': feature,
+    flwPlanId: { $exists: true },
+  })
+  return sellable === 0
 }
 
 /**
@@ -282,6 +352,17 @@ export async function subscriptionSummary(context: EntitlementContext) {
     subscribed: true as const,
     standing: 'live' as const,
     status: subscription.status,
+    /*
+      The id, not just the name.
+
+      A client deciding which plan somebody is already on had only `planName`
+      to compare against, and `name` carries no unique index -- the same
+      product ships at several intervals, so "Premium" monthly and "Premium"
+      yearly collide. A reader on the monthly one then found the yearly card
+      marked as theirs and could not upgrade, and a renamed plan made their
+      own plan look purchasable again.
+    */
+    planId: plan?._id ? String(plan._id) : undefined,
     planName: plan?.name,
     interval: plan?.interval,
     amountMinor: plan?.amountMinor,
