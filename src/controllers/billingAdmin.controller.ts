@@ -324,6 +324,54 @@ export const adminUpdatePlan = async (req: Request, res: Response) => {
       plan.entitlements = parsed.value
     }
 
+    /*
+      Which monthly plan this one is the same tier as.
+
+      Editable because a longer period created by hand -- the "New plan" form
+      makes one with no link at all -- is otherwise a row that happens to
+      share a name, and nothing can work out what it saves. `offer-yearly`
+      sets this itself; this is the way to say it about everything else.
+
+      Every condition below is a way the link would produce a wrong number
+      rather than no number, which is the worse failure: a saving compared
+      against the wrong currency, against another longer period, or against
+      itself.
+    */
+    if (req.body?.sameTierAs !== undefined) {
+      const raw = req.body.sameTierAs
+
+      if (raw === null || raw === '') {
+        plan.sameTierAs = undefined
+      } else {
+        if (plan.interval === 'monthly') {
+          return res.status(400).json({
+            message: 'A monthly plan is the tier others are compared against, not one of them.',
+          })
+        }
+
+        const target = await Plan.findById(param(raw)).select('interval audience currency').lean()
+        if (!target) return res.status(404).json({ message: 'No such plan to pair it with' })
+        if (String(target._id) === String(plan._id)) {
+          return res.status(400).json({ message: 'A plan cannot be the same tier as itself' })
+        }
+        if (target.interval !== 'monthly') {
+          return res.status(400).json({
+            message: 'Pair it with the MONTHLY plan of the same tier. The saving is against a month.',
+          })
+        }
+        if (target.audience !== plan.audience) {
+          return res.status(400).json({ message: 'Those two plans are for different audiences' })
+        }
+        if (target.currency !== plan.currency) {
+          return res.status(400).json({
+            message: 'Those two plans are priced in different currencies, so nothing can be compared',
+          })
+        }
+
+        plan.sameTierAs = target._id
+      }
+    }
+
     await plan.save()
 
     // The free tier is cached for a few seconds behind every permission check
@@ -436,6 +484,18 @@ export const adminRepricePlan = async (req: Request, res: Response) => {
       active: true,
       createdBy: new Types.ObjectId(req.user.id),
       replaces: plan._id,
+      /*
+        The tier link travels with the price.
+
+        Without this, repricing a quarterly or yearly plan produced a
+        replacement that belonged to no tier: the catalogue could no longer
+        tell which monthly price to compare it against, so the saving line
+        vanished from a plan that still saved exactly as much. Both names are
+        carried because both are read.
+      */
+      sameTierAs: plan.sameTierAs ?? plan.yearlyOf,
+      yearlyOf: plan.yearlyOf,
+      yearlyDiscountBps: plan.yearlyDiscountBps,
     })
 
     const created = await createPaymentPlan({
@@ -509,7 +569,10 @@ export const adminRepricePlan = async (req: Request, res: Response) => {
       the alternative is a yearly price that quietly stops relating to the
       month it was calculated from.
     */
-    const strandedYearly = await Plan.find({ yearlyOf: plan._id, active: true })
+    const strandedYearly = await Plan.find({
+      $or: [{ sameTierAs: plan._id }, { yearlyOf: plan._id }],
+      active: true,
+    })
       .select('name amountMinor currency')
       .lean()
 
@@ -705,6 +768,10 @@ export const adminOfferYearly = async (req: Request, res: Response) => {
       active: true,
       createdBy: new Types.ObjectId(req.user.id),
       yearlyOf: monthly._id,
+      // Both, deliberately. `sameTierAs` is what everything reads now; the
+      // older name stays written because the admin panel still asks it which
+      // monthly plans are already sold by the year.
+      sameTierAs: monthly._id,
       // Frozen beside the price it produced, so "why is this the figure?" is
       // answerable later without knowing what the setting happens to say then.
       yearlyDiscountBps: discountBps,
@@ -790,7 +857,19 @@ export const adminArchivePlan = async (req: Request, res: Response) => {
       Archiving, not cancelling: whoever already bought a year keeps it, which
       is what archiving has always meant here.
     */
-    const yearly = await Plan.find({ yearlyOf: plan._id, active: true })
+    /*
+      Every longer period of the same tier, not only the year.
+
+      A quarterly plan left on sale after its monthly half is withdrawn
+      offers a product that has just been retired, at a price derived from a
+      figure nobody can see any more -- which was already the reason the
+      yearly half went with it. Both link names are matched, because rows
+      made before `sameTierAs` carry only the older one.
+    */
+    const yearly = await Plan.find({
+      $or: [{ sameTierAs: plan._id }, { yearlyOf: plan._id }],
+      active: true,
+    })
     for (const companion of yearly) {
       companion.active = false
       companion.archivedAt = new Date()
