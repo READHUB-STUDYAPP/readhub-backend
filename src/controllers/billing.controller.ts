@@ -3,8 +3,8 @@ import { isValidObjectId } from 'mongoose'
 
 import PaymentIntent from '../models/paymentIntent.js'
 import User from '../models/User.js'
-import Plan, { type PlanAudience } from '../models/plan.js'
-import { MONTHS_IN_YEAR } from '../models/yearlyDiscount.js'
+import Plan, { MONTHS_IN, tierLinkOf, type PlanAudience } from '../models/plan.js'
+
 import Community from '../models/community.js'
 import CommunityMember from '../models/communityMember.js'
 import { resolveByReference, startCheckout } from '../services/billing/checkout.js'
@@ -66,7 +66,7 @@ export const listPlans = async (req: Request, res: Response) => {
         screen put the year beside the month instead of beneath it.
       */
       .select(
-        'name description audience interval amountMinor currency entitlements yearlyOf yearlyDiscountBps',
+        'name description audience interval amountMinor currency entitlements yearlyOf sameTierAs yearlyDiscountBps',
       )
       .sort({ amountMinor: 1 })
       .lean()
@@ -85,17 +85,41 @@ export const listPlans = async (req: Request, res: Response) => {
     )
 
     const withSavings = plans.map((plan) => {
-      if (plan.interval !== 'yearly' || !plan.yearlyOf) return plan
-      const monthly = monthlyById.get(String(plan.yearlyOf))
+      /*
+        Any period longer than a month, not only a year.
+
+        A quarterly plan is the same tier bought three months at a time and
+        saves money in exactly the same way, and this only ever looked at
+        yearly rows -- so the one period in the middle was the one with
+        nothing to show for itself. The link is read through `tierLinkOf`
+        because it is written as `sameTierAs` now and as `yearlyOf` before.
+      */
+      if (plan.interval === 'monthly') return plan
+
+      const link = tierLinkOf(plan)
+      if (!link) return plan
+
+      const monthly = monthlyById.get(String(link))
       if (!monthly || monthly.currency !== plan.currency) return plan
 
-      const fullMinor = monthly.amountMinor * MONTHS_IN_YEAR
+      const fullMinor = monthly.amountMinor * MONTHS_IN[plan.interval]
       return {
         ...plan,
-        // What twelve months would have cost, and the difference. Both sent
-        // whole so nothing downstream has to recompute either.
+        /*
+          What the same months would have cost paid monthly, and the
+          difference. Both sent whole so nothing downstream has to recompute
+          either -- a saving worked out in a browser drifts from the amount
+          actually charged the moment one of the two prices changes, and an
+          advertised saving that does not match the receipt is worse than no
+          saving shown at all.
+
+          `monthlyMinor` goes with them so a client can say "two months free"
+          without dividing by a price it cannot see: the monthly row may not
+          be in view at all when a single tier is on screen.
+        */
         fullMinor,
         savingMinor: Math.max(0, fullMinor - plan.amountMinor),
+        monthlyMinor: monthly.amountMinor,
       }
     })
 
