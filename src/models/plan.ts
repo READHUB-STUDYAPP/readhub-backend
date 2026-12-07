@@ -22,6 +22,35 @@ export type PlanAudience = 'reader' | 'community'
 export type PlanInterval = 'monthly' | 'quarterly' | 'yearly'
 
 /**
+ * How many months each period covers.
+ *
+ * The one place that knows a quarter is three months. It is what turns a
+ * linked monthly price into "what twelve months would have cost", so a
+ * screen can say what the longer period saves without multiplying anything
+ * itself.
+ */
+export const MONTHS_IN: Record<PlanInterval, number> = {
+  monthly: 1,
+  quarterly: 3,
+  yearly: 12,
+}
+
+/**
+ * The monthly plan a longer-period row belongs to, whichever field holds it.
+ *
+ * Written as `sameTierAs` now and as `yearlyOf` before, and a yearly plan
+ * created today carries both. Reading them in one place is what keeps a
+ * caller from checking only the newer field and silently losing every pairing
+ * made before it existed.
+ */
+export function tierLinkOf(plan: {
+  sameTierAs?: Types.ObjectId | null
+  yearlyOf?: Types.ObjectId | null
+}): Types.ObjectId | undefined {
+  return plan.sameTierAs ?? plan.yearlyOf ?? undefined
+}
+
+/**
  * Paid, or the free tier.
  *
  * The free tier used to be three constants in `gates.ts`, which meant raising
@@ -82,6 +111,22 @@ export interface IPlan extends Document {
    * thing.
    */
   yearlyOf?: Types.ObjectId
+  /**
+   * The monthly plan this row is the same tier as, bought over a longer period.
+   *
+   * The general form of `yearlyOf`, which could only ever mean a year. A tier
+   * sold three ways is three rows with the same name, and without a link
+   * between them a buyer is offered the same product twice with nothing to
+   * say they are the same thing -- and nothing can work out what the longer
+   * period saves, because it does not know which monthly price to compare
+   * against.
+   *
+   * `yearlyOf` is still written alongside this one when a year is offered,
+   * and still read as a fallback, so rows created before this field keep
+   * their pairing. Read both through `tierLinkOf` rather than either
+   * directly.
+   */
+  sameTierAs?: Types.ObjectId
   /** The discount in force when this yearly plan was made. FROZEN, like the price. */
   yearlyDiscountBps?: number
   /** What a subscriber on this plan may reach, and how much of each. */
@@ -118,6 +163,7 @@ const planSchema = new Schema<IPlan>(
     kind: { type: String, required: true, enum: ['free', 'paid'], default: 'paid' },
     replaces: { type: Schema.Types.ObjectId, ref: 'Plan' },
     yearlyOf: { type: Schema.Types.ObjectId, ref: 'Plan', index: true },
+    sameTierAs: { type: Schema.Types.ObjectId, ref: 'Plan', index: true },
     yearlyDiscountBps: { type: Number, min: 0 },
     /*
       Integer minor units. Only the free tier may be zero, and it is zero by
